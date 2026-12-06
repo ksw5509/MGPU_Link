@@ -384,6 +384,7 @@ extern bool g_hl_enable;
 extern int g_menu_hold;
 extern bool g_ui_auto;
 extern bool g_ui_shadow;
+extern bool g_ptr_restore;
 extern bool g_menu_hold_dirty;
 extern int g_hl_state;
 extern double g_hl_share;
@@ -925,6 +926,7 @@ bool CamLoad()
     }
     g_ui_shadow = IniGet(L"HostUiShadow", 0) != 0;
     g_ui_auto = IniGet(L"LinkUiAuto", 0) != 0;   // the add-on's own key (it writes it when the switch is moved)
+    g_ptr_restore = IniGet(L"PtrRestore", 1) != 0;   // the add-on's own key as well
     g_menu_hold = IniGet(L"HostMenuFps", 180);
     if (g_menu_hold != 0 && (g_menu_hold < 30 || g_menu_hold > 480)) g_menu_hold = 180;
     if (g_even_fps100 < 2000 || g_even_fps100 > 100000) g_even_fps100 = 0;
@@ -1205,6 +1207,17 @@ void DrawLinkTab(reshade::api::effect_runtime *)
     ImGui::SliderFloat("크기", &size, 0.3f, 6.0f, "x%.1f");
     dragging = ImGui::IsItemActive();
     if (ImGui::IsItemDeactivatedAfterEdit()) SendSetting(MGPU_LINK_SET_OSD_SCALE, static_cast<int>(size * 10.0f + 0.5f));
+
+    ImGui::SeparatorText("마우스");
+    {   // the pointer put back (2026-12-06): the add-on's PtrRestore, moved from here
+        bool pr = g_ptr_restore;
+        if (ImGui::Checkbox("마우스가 왼쪽 위 구석으로 튀면 원래 자리로 되돌리기", &pr))
+        {
+            g_ptr_restore = pr;
+            SendSetting(MGPU_LINK_SET_PTR_RESTORE, pr ? 1 : 0);
+        }
+        ImGui::TextDisabled("게임을 시작할 때 포인터가 혼자 왼쪽 위로 가는 경우 되돌립니다. 직접 움직인 것은 건드리지 않습니다. 바로 적용됩니다.");
+    }
 }
 
 long long Qpc()
@@ -1264,6 +1277,7 @@ bool g_menu_fg = true;           // the panel's switch (HostMenuFg): see A MENU:
 bool g_hl_enable = true;         // the panel's switch (HostHudLess): see THE HUD-LESS FRAME
 bool g_ui_shadow = false;        // the panel's switch (HostUiShadow): the UI layer takes in the 2 pixels around the HUD (its drop shadow)
 bool g_ui_auto = false;          // the panel's switch (LinkUiAuto, the add-on's key): THE UI LAYER, FOUND BY ITSELF (experimental)
+bool g_ptr_restore = true;       // the panel's switch (PtrRestore, the add-on's key): a pointer that jumps to the top left corner is put back
 int g_menu_hold = 180;           // the panel's menu rate (HostMenuFps): the game in a menu, fps; 0 = not held
 bool g_menu_hold_dirty = true;   // to be told to the add-on (once at the start, and when moved)
 int g_hl_state = 0;              // 0 none this session, 1 waiting for one, 2 used, 3 not used: too much of it differs from the frame

@@ -4635,6 +4635,31 @@ const uint32_t kTonemap[2] = { 0xC8F3C12Cu, 0xD5EB7D0Bu };
 std::atomic<int> g_want{-1};
 std::atomic<uint64_t> g_pipe[8];
 std::atomic<unsigned> g_pipe_n{0};
+// A PLACE FOR A PIPELINE (2026-12-06): the 8 places were given out once and never again - a game that makes its
+// pipelines anew (a change of its graphics options; Cyberpunk 2077 makes 4 of its final pass at the start) had none
+// left after the eighth, and its HUD was not taken until it was started again. Now: a place whose pipeline was
+// destroyed is given out again, the same pipeline is not written twice, and two threads cannot take the same place.
+// The count only grows (it also says "this game has a way of its own").
+std::mutex g_slot_mx;
+bool slot_put(std::atomic<uint64_t> *slots, std::atomic<unsigned> &count, uint64_t h)
+{
+    std::lock_guard<std::mutex> lk(g_slot_mx);
+    const unsigned n = count.load(std::memory_order_relaxed);
+    for (unsigned i = 0u; i < n; ++i) if (slots[i].load(std::memory_order_relaxed) == h) return true;
+    for (unsigned i = 0u; i < n; ++i)
+        if (slots[i].load(std::memory_order_relaxed) == 0ull) { slots[i].store(h, std::memory_order_relaxed); return true; }
+    if (n >= 8u) return false;
+    slots[n].store(h, std::memory_order_relaxed);
+    count.store(n + 1u, std::memory_order_release);
+    return true;
+}
+void slot_clear(std::atomic<uint64_t> *slots, const std::atomic<unsigned> &count, uint64_t h)
+{
+    const unsigned n = count.load(std::memory_order_acquire);
+    if (n == 0u) return;
+    std::lock_guard<std::mutex> lk(g_slot_mx);
+    for (unsigned i = 0u; i < n; ++i) if (slots[i].load(std::memory_order_relaxed) == h) slots[i].store(0ull, std::memory_order_relaxed);
+}
 // THE UI LAYER (2026-12-06, from the record of 2026-12-06 01:53, Cyberpunk 2077): the game draws its HUD into an
 // R8G8B8A8_UNORM_SRGB texture of the frame's size of its own, and ONE final pass (pixel shader CRC-32 0xDC2FD8BE) lays
 // it over the scene while it writes the HDR10 back buffer - so there is no picture without the HUD anywhere. What
@@ -4665,8 +4690,40 @@ std::atomic<unsigned long long> g_ui_bb_binds{0}, g_ui_draw_takes{0};
 // target first, then makes the HUD layer (B8G8R8A8, R7) readable, then draws - on the same list - and its target was
 // never one of the chain's back buffers as ReShade names them. So: the HUD layer made readable on a list, and the next
 // draw of that list into a target of the frame's size that is not 8 bits a channel = the pass that lays it over.
-std::mutex g_uirt_mx;
-std::unordered_map<uint64_t, unsigned> g_uirt;   // list -> its render target's format, if of the frame's size (0 = not)
+// list -> its render target's format, if of the frame's size (0 = not). No lock (2026-12-06): it is written at every
+// render target bind of the game while the search runs, on every thread that records - a table of atomics, the list's
+// pointer its key. 16 places looked at from the key's own; all 16 another list's: the first is given to this list.
+struct uirt_slot { std::atomic<uint64_t> key; std::atomic<unsigned> fmt; };
+uirt_slot g_uirt[1024];
+inline unsigned uirt_at(uint64_t k) { return static_cast<unsigned>(((k >> 4) * 0x9E3779B97F4A7C15ull) >> 54); }
+void uirt_set(uint64_t k, unsigned f)
+{
+    if (k == 0ull) return;
+    const unsigned h = uirt_at(k);
+    for (unsigned i = 0u; i < 16u; ++i)
+    {
+        uirt_slot &s = g_uirt[(h + i) & 1023u];
+        uint64_t have = s.key.load(std::memory_order_relaxed);
+        if (have == 0ull && s.key.compare_exchange_strong(have, k, std::memory_order_relaxed)) have = k;
+        if (have == k) { s.fmt.store(f, std::memory_order_relaxed); return; }
+    }
+    uirt_slot &s = g_uirt[h & 1023u];
+    s.fmt.store(0u, std::memory_order_relaxed);
+    s.key.store(k, std::memory_order_relaxed);
+    s.fmt.store(f, std::memory_order_relaxed);
+}
+unsigned uirt_get(uint64_t k)
+{
+    const unsigned h = uirt_at(k);
+    for (unsigned i = 0u; i < 16u; ++i)
+    {
+        const uirt_slot &s = g_uirt[(h + i) & 1023u];
+        const uint64_t have = s.key.load(std::memory_order_relaxed);
+        if (have == k) return s.fmt.load(std::memory_order_relaxed);
+        if (have == 0ull) return 0u;
+    }
+    return 0u;
+}
 std::atomic<uint64_t> g_ui_pend_cmd{0};
 bool ui_fmt8(unsigned f) { return f == 27u || f == 28u || f == 29u || f == 87u || f == 90u || f == 91u; }
 std::atomic<unsigned> g_ui_fmt[6];
@@ -4795,12 +4852,7 @@ bool on_draw(reshade::api::command_list *c, uint32_t, uint32_t, uint32_t, uint32
     if (g_ui_pend_cmd.load(std::memory_order_relaxed) == reinterpret_cast<uint64_t>(c) && c != nullptr &&
         g_ui_pipe_n.load(std::memory_order_relaxed) == 0u && ui_auto_now())
     {   // THE UI LAYER, FOUND BY ITSELF: the draw after it was made readable on this list
-        unsigned f = 0u;
-        {
-            std::lock_guard<std::mutex> lk(g_uirt_mx);
-            auto it = g_uirt.find(reinterpret_cast<uint64_t>(c));
-            if (it != g_uirt.end()) f = it->second;
-        }
+        const unsigned f = uirt_get(reinterpret_cast<uint64_t>(c));
         if (f != 0u && !ui_fmt8(f))
         {
             uint64_t me = reinterpret_cast<uint64_t>(c);
@@ -4857,13 +4909,25 @@ void ui_auto_at_rt(reshade::api::command_list *c, reshade::api::resource_view rt
             if (d.type == reshade::api::resource_type::texture_2d && d.texture.width == fw && d.texture.height == fh)
                 f = static_cast<unsigned>(d.texture.format);
         }
-        std::lock_guard<std::mutex> lk(g_uirt_mx);
-        if (g_uirt.size() > 4096u) g_uirt.clear();
-        g_uirt[reinterpret_cast<uint64_t>(c)] = f;
+        uirt_set(reinterpret_cast<uint64_t>(c), f);
     }
     if (r == 0) return;
     for (int i = 0; i < 4; ++i)
         if (r == g_bb[i].load(std::memory_order_relaxed)) { g_ui_bb_binds.fetch_add(1ull, std::memory_order_relaxed); ui_take(c); return; }
+}
+// A LIST BEGUN ANEW (2026-12-06): what the search kept for it is of its last use. Left as it was, a HUD layer made
+// readable on a list that never drew it over stayed "the next draw of this list" into the frames after - the layer
+// could then be taken at another pass's draw, before it was drawn. One load where there is nothing kept.
+void on_reset_list(reshade::api::command_list *c)
+{
+    uint64_t me = reinterpret_cast<uint64_t>(c);
+    if (me == 0ull) return;
+    if (g_ui_pend_cmd.load(std::memory_order_relaxed) == me)
+    {
+        g_ui_pend_cmd.compare_exchange_strong(me, 0ull);
+        me = reinterpret_cast<uint64_t>(c);
+    }
+    if (g_ui_pipe_n.load(std::memory_order_relaxed) == 0u && ui_auto_now()) uirt_set(me, 0u);
 }
 void on_bind_rts(reshade::api::command_list *c, uint32_t count, const reshade::api::resource_view *rtvs, reshade::api::resource_view dsv)
 {
@@ -4988,13 +5052,9 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
         }
         if (crc[1] == kUiComposite)
         {
-            const unsigned n = g_ui_pipe_n.load(std::memory_order_relaxed);
-            if (n < 8u)
-            {
-                g_ui_pipe[n].store(pipeline.handle, std::memory_order_relaxed);
-                g_ui_pipe_n.store(n + 1u, std::memory_order_release);
-                mgpu::hostlink::note_hl_ui();
-            }
+            const bool placed = slot_put(g_ui_pipe, g_ui_pipe_n, pipeline.handle);
+            if (placed) mgpu::hostlink::note_hl_ui();
+            else mgpu::diag::info("[MGPU][LINK] THE UI LAYER: 8 pipelines of the game's final pass are alive at once - this one is not watched.");
             char l[260];
             snprintf(l, sizeof l, "[MGPU][LINK] THE UI LAYER: the game's final pass (pixel shader CRC-32 0x%08X) is pipeline 0x%llx - "
                      "its HUD layer is taken there, just before it is laid over the scene.", crc[1], (unsigned long long)pipeline.handle);
@@ -5010,13 +5070,8 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
             if (d[j].code == nullptr || d[j].code_size == 0) continue;
             const uint32_t crc = crc32(d[j].code, d[j].code_size);
             if (crc != kTonemap[0] && crc != kTonemap[1]) continue;
-            const unsigned n = g_pipe_n.load(std::memory_order_relaxed);
-            if (n < 8u)
-            {
-                g_pipe[n].store(pipeline.handle, std::memory_order_relaxed);
-                g_pipe_n.store(n + 1u, std::memory_order_release);
-                mgpu::hostlink::note_hl_source();
-            }
+            if (slot_put(g_pipe, g_pipe_n, pipeline.handle)) mgpu::hostlink::note_hl_source();
+            else mgpu::diag::info("[MGPU][LINK] THE HUD-LESS FRAME: 8 pipelines of the game's tone mapping shader are alive at once - this one is not watched.");
             if (g_said_pipe.fetch_add(1u, std::memory_order_relaxed) < 8u)
             {
                 char l[300];
@@ -5030,9 +5085,12 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
 }
 void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline)
 {
-    const unsigned n = g_pipe_n.load(std::memory_order_acquire);
-    for (unsigned i = 0; i < n; ++i)
-        if (g_pipe[i].load(std::memory_order_relaxed) == pipeline.handle) g_pipe[i].store(0ull, std::memory_order_relaxed);
+    if (pipeline.handle == 0) return;
+    slot_clear(g_pipe, g_pipe_n, pipeline.handle);
+    slot_clear(g_ui_pipe, g_ui_pipe_n, pipeline.handle);   // (2026-12-06: was kept - another pipeline at the same address was then taken for the final pass)
+    if (!want()) return;
+    std::lock_guard<std::mutex> lk(g_rec_mx);
+    g_pipe_crc.erase(pipeline.handle);   // its shaders' CRCs with it: the address can be another pipeline's next
 }
 // THE UI LAYER: the HUD layer, copied on the final pass's list where its pipeline is bound (it is a pixel shader
 // resource there: the pass reads it). Only a layer seen go to a shader resource this frame or the one before.
@@ -5321,6 +5379,12 @@ void hl_rec_at_dlss()
 // answers for itself) and says it when the pointer lands within two pixels of the top left corner from further away.
 namespace ptrwatch
 {
+std::atomic<int> g_restore{-1};   // PtrRestore: -1 not read yet, 0 left alone, 1 put back (the output program's panel moves it)
+void set_restore(int on)
+{
+    g_restore.store(on != 0 ? 1 : 0, std::memory_order_relaxed);
+    (void)mgpu::gpu1::ui_ini_write("PtrRestore", on != 0 ? 1 : 0);
+}
 void on_game_present()
 {
     static POINT last{};
@@ -5333,9 +5397,29 @@ void on_game_present()
     ci.cbSize = sizeof ci;
     if (!GetCursorInfo(&ci)) return;
     POINT p = ci.ptScreenPos;
+    // WHEN IT IS PUT BACK (2026-12-06, second go). "Only while the link is set up" was wrong: in Crimson Desert the jump
+    // came 12 s after the link was up - half a second after the game's window was first in front. So it is told by what
+    // the jump looks like instead, at any time: 300 pixels or more in one step to the corner, and either nothing was
+    // pressed or moved since the place before was read (then it cannot be the player's hand), or the pointer was all but
+    // at rest the step before (a hand does not go from rest to that in one frame). A pointer the player moves into the
+    // corner comes there in steps, or from near by: left alone.
+    static POINT before{};
+    static DWORD last_tick = 0u;
+    const DWORD tick = GetTickCount();
     if (have && said < 30u && p.x <= 1 && p.y <= 1 && (last.x > 40 || last.y > 40))
     {
         ++said;
+        const bool write = true;
+        const auto far_of = [](POINT a, POINT b) {   // the larger of the two distances, across and down
+            const long dx = a.x > b.x ? a.x - b.x : b.x - a.x, dy = a.y > b.y ? a.y - b.y : b.y - a.y;
+            return dx > dy ? dx : dy; };
+        const long jump = far_of(last, p), step = far_of(last, before);
+        LASTINPUTINFO li{};
+        li.cbSize = sizeof li;
+        const bool idle = GetLastInputInfo(&li) != FALSE && (int)(li.dwTime - last_tick) < 0;
+        const bool not_hand = jump >= 300 && (idle || step * 8 <= jump);   // true: not the player's hand
+        int restore = g_restore.load(std::memory_order_relaxed);
+        if (restore < 0) { restore = u26_ini_int("PtrRestore", 1, 0, 1); g_restore.store(restore, std::memory_order_relaxed); }
         RECT clip{};
         GetClipCursor(&clip);
         const HWND fg = GetForegroundWindow();
@@ -5343,29 +5427,32 @@ void on_game_present()
         if (fg != nullptr) GetWindowThreadProcessId(fg, &fpid);
         char cls[80] = {};
         if (fg != nullptr) GetClassNameA(fg, cls, (int)sizeof cls);
-        char l[520];
+        char l[560];
         snprintf(l, sizeof l, "[MGPU][PTR] the pointer jumped to the top left corner (%ld,%ld) from (%ld,%ld), %.1f s after this add-on's "
                  "first present | pointer %s | in front: class \"%s\" of %s | the pointer is held to (%ld,%ld)-(%ld,%ld) | the link %s, "
-                 "the output program's frames %s.",
+                 "the output program's frames %s | %ld pixels in one step, %ld the step before, %s | %s.",
                  (long)p.x, (long)p.y, (long)last.x, (long)last.y, (double)(now - t0) / 1000.0,
                  (ci.flags & CURSOR_SHOWING) ? "shown" : "hidden", cls,
                  fg == nullptr ? "nobody" : (fpid == GetCurrentProcessId() ? "the game" : "another program"),
                  (long)clip.left, (long)clip.top, (long)clip.right, (long)clip.bottom,
-                 mgpu::hostlink::on() ? "on" : "not up yet", mgpu::hostlink::owns_picture() ? "on screen" : "not on screen");
-        mgpu::diag::info(l);
+                 mgpu::hostlink::on() ? "on" : "not up yet", mgpu::hostlink::owns_picture() ? "on screen" : "not on screen",
+                 jump, step, idle ? "no key or mouse input in between" : "there was input in between",
+                 not_hand ? (restore == 0 ? "not the player's hand, but the switch is off: left alone"
+                                                                            : "not the player's hand: put back")
+                          : "may be the player's own move: left alone");
+        if (write) mgpu::diag::info(l);
         // PUT BACK (2026-12-06): seen in Cyberpunk 2077 (as the game set up a device), in Star Wars Jedi: Survivor (the
         // very frame the game created its DLSS), and in Crimson Desert - once each, a single jump, never asked for by the
         // player. With the game in front, the pointer goes back where it was (PtrRestore=0 in mgpu.ini: left alone).
-        static int restore = -1;
-        if (restore < 0) restore = u26_ini_int("PtrRestore", 1, 0, 1);
-        if (restore == 1 && fg != nullptr && fpid == GetCurrentProcessId() && SetCursorPos(last.x, last.y))
+        if (restore == 1 && not_hand && fg != nullptr && fpid == GetCurrentProcessId() && SetCursorPos(last.x, last.y))
         {
             snprintf(l, sizeof l, "[MGPU][PTR] put back to (%ld,%ld) (PtrRestore=1).", (long)last.x, (long)last.y);
-            mgpu::diag::info(l);
+            if (write) mgpu::diag::info(l);
             p = last;
         }
     }
-    last = p; have = true;
+    before = have ? last : p;
+    last = p; last_tick = tick; have = true;
 }
 }   // namespace ptrwatch
 
@@ -5438,6 +5525,12 @@ LRESULT CALLBACK gm_proc(int code, WPARAM wp, LPARAM lp)
 }
 void on_game_present(reshade::api::swapchain *chain)
 {
+    // OFF UNLESS ASKED FOR (2026-12-06): this was written for one fault and stayed on in the build that went out - the
+    // keys a player presses, by number and time, in ReShade.log. InputRecord=1 in mgpu.ini turns it on; otherwise no
+    // hook is set and nothing is written.
+    static int asked = -1;
+    if (asked < 0) asked = u26_ini_int("InputRecord", 0, 0, 1);
+    if (asked == 0) return;
     LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
     g_present_qpc.store(q.QuadPart, std::memory_order_relaxed);
     const unsigned long long pn = g_present_n.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -5576,6 +5669,7 @@ static void on_present(reshade::api::command_queue *queue,
                     case MGPU_LINK_SET_LOCK_AUTO: mgpu::hostlink::set_lock_auto(set_val); break;
                     case MGPU_LINK_SET_MENU_FPS: mgpu::hostlink::set_menu_fps(set_val); break;
                     case MGPU_LINK_SET_MENU_HOLD: mgpu::hostlink::set_menu_hold(set_val); break;
+                    case MGPU_LINK_SET_PTR_RESTORE: ptrwatch::set_restore(b); break;   // the pointer put back: at once, and written
                     default: break;
                     }
                 }
@@ -6656,6 +6750,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         reshade::register_event<reshade::addon_event::end_render_pass>(hlfind::on_end_pass);
         reshade::register_event<reshade::addon_event::copy_resource>(hlfind::on_copy_res);
         reshade::register_event<reshade::addon_event::copy_texture_region>(hlfind::on_copy_tex);
+        reshade::register_event<reshade::addon_event::reset_command_list>(hlfind::on_reset_list);
         // V65: the bridge steps aside while the game's overlay is open.
         reshade::register_event<reshade::addon_event::reshade_open_overlay>(
             on_reshade_open_overlay);

@@ -45,7 +45,8 @@
 #define MGPU_LINK_SET_UI_AUTO      15u   // 0 / 1: the HUD layer looked for in any game (experimental; mgpu.ini LinkUiAuto, from the next start)
 #define MGPU_LINK_SET_MENU_HOLD    14u   // x100: the rate the game is held at in a menu; 0 = not held (the panel, HostMenuFps)
 #define MGPU_LINK_SET_LOCK_AT      12u   // 0 / 1: where the game is held - 1 at its simulation start (FGLockAt=1), 0 after its present
-#define MGPU_LINK_SET_KEYS 16u           // keys are below this
+#define MGPU_LINK_SET_PTR_RESTORE 16u   // 0 / 1: a pointer that jumps to the top left corner is put back (mgpu.ini PtrRestore; at once)
+#define MGPU_LINK_SET_KEYS 17u           // keys are below this
 #define MGPU_LINK_PANEL_STALE_MS 400u    // see host_panel_ms
 #define MGPU_LINK_PANEL_WAIT_MS 3000u    // see hold_state: the longest wait for keys to be released
 #define MGPU_LINK_SETS 8u                // places in the ring below

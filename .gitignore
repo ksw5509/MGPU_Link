@@ -1,0 +1,15 @@
+# build output
+addon/build/
+host/build/
+build_log*.txt
+*.addon64
+*.exe
+*.obj
+*.pdb
+
+# fetched at build time, not committed
+addon/ext/ngx/
+addon/deps/
+
+# logs
+*.log

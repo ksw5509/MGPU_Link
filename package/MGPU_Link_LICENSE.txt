@@ -1,0 +1,86 @@
+MGPU Link
+=========
+nvngx.dll_mgpu_link.addon64 and mgpu_host\mgpu_host.exe
+
+MGPU Link is an unofficial modified version of MGPU Bridge by Marcelo Guibout.
+It is not made, endorsed or supported by the author of MGPU Bridge.
+
+
+MIT License
+
+Copyright (c) 2026 Marcelo Guibout (MGPU Bridge, the original work)
+Copyright (c) 2026 noname (MGPU Link: the changes, the output program mgpu_host.exe)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Third-party notices
+-------------------
+The full texts come with this package, next to this file unless noted.
+
+- MGPU Bridge, Copyright (c) 2026 Marcelo Guibout - MIT License
+  (MGPU_Bridge_LICENSE.txt). The add-on is built from its source code.
+  The components MGPU Bridge itself uses (ReShade add-on API headers, Dear ImGui
+  headers, DLSS-NR Cost-Scaler shaders, SafetyHook, Zydis, NVIDIA NGX headers)
+  and their notices are listed in MGPU_Bridge_THIRD_PARTY.md.
+
+- ReShade, Copyright 2014 Patrick Mours - BSD 3-Clause License. MGPU Link is a
+  ReShade add-on; ReShade itself is not part of this package and is installed by
+  the user.
+
+- NVIDIA Streamline SDK, Copyright (c) 2023 NVIDIA CORPORATION - MIT License
+  (mgpu_host\MFGUnlock-Streamline\NVIDIA-Streamline-license.txt, also
+  NVIDIA_Streamline_LICENSE.txt). The Streamline files in
+  mgpu_host\MFGUnlock-Streamline (sl.interposer.dll, sl.common.dll,
+  sl.dlss_g.dll, sl.pcl.dll) are NVIDIA's, unmodified. mgpu_host.exe and the
+  add-on read and write Streamline's public structures (sl::Preferences,
+  sl::Constants, sl::Resource, sl::ResourceTag) using the layouts and identifiers
+  published in the SDK's headers. NVIDIA DLSS (nvngx_dlss.dll, nvngx_dlssg.dll,
+  nvngx_dlssnr.dll) and Reflex (sl.reflex.dll) files are NOT part of this
+  package; the user supplies them.
+
+
+Credits
+-------
+- Atomic MGPU Bridge by davidm71 (a fork of MGPU Bridge, MIT License): the idea
+  of handing frame generation a picture without the HUD ("HUD-less") came from
+  that project. MGPU Link's implementation is its own; no code was taken from it.
+  The GPU 0 staging copy in the add-on (StageCopy) follows his design, as noted
+  in MGPU Bridge's source.
+
+- "RenoDX - Crimson Desert" (RenoDX project): MGPU Link's output program works
+  with that add-on's DLSS 5 hook points, and the add-on recognises Crimson
+  Desert's tone mapping shader by the same fingerprint that add-on uses. The
+  shader mgpu_host.exe binds for it (mgpu_host_tm.bin) is its own empty shader,
+  made to carry that fingerprint; nothing of the game's or of that add-on is
+  included in this package.
+
+- MFG Unlock (renodx-mfgunlock.addon64): mgpu_host.exe works with it - it adds
+  information to the Streamline calls that add-on makes on the output side (the
+  HUD for frame generation, no log files). MFG Unlock is not included in this
+  package and is not modified.
+
+- Cyberpunk 2077 and Star Wars Jedi: Survivor: MGPU Link recognises points in
+  their frames (a shader fingerprint, the order of a frame's steps) to find the
+  HUD layer. Nothing of the games is included.
+
+NVIDIA, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation.
+Crimson Desert is a trademark of Pearl Abyss. Cyberpunk 2077 is a trademark of
+CD PROJEKT S.A. Star Wars Jedi: Survivor is a trademark of Lucasfilm Ltd. and
+Electronic Arts Inc. Their use here is descriptive only.

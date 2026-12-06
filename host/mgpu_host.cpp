@@ -2777,6 +2777,8 @@ int main(int argc, char **argv)
     unsigned gave_back = 0, away_hides = 0;
     int front = 0;   // 0 nothing, 1 the game, 2 this program, 3 another program
     char front_class[64] = "";
+    bool front_popup = false;     // the window in front is one of the game's own that is not its picture (see below)
+    long long t_find = 0;         // when the game's picture window was last looked for
     const DWORD self_pid = GetCurrentProcessId();
     // Frames that reach the display: the native swap chain's present count (Streamline's proxy hands the question
     // on), which counts generated frames too. mult = presents per frame of this program, smoothed.
@@ -2997,6 +2999,42 @@ int main(int argc, char **argv)
             DWORD fpid = 0;
             if (fg != nullptr) GetWindowThreadProcessId(fg, &fpid);
             front = fg == nullptr ? 0 : (fpid == game_pid ? 1 : (fpid == self_pid ? 2 : 3));
+            // A WINDOW OF THE GAME'S OWN THAT IS NOT ITS PICTURE (2026-12-06, Wuthering Waves: the log-in box did not
+            // show; with Alt+Tab it did). The box is a window of its own (class #32770, a dialog) in the game's process.
+            // "The game is in front" kept this window on top, over the box. Such a window is treated as another program
+            // in front: this window steps aside until the game's picture window is in front again.
+            // Which window is the picture's: the largest visible top-level window of the game's that has no owner
+            // (FindGameWindow), looked for again while another one is in front. Taken for such a box only when it is
+            // visible, not minimised, at least 20000 pixels and under nine tenths of the picture window's area, and not
+            // one of this add-on's own - a hidden or tiny window a game keeps for its input is not one.
+            bool popup = false;
+            if (front == 1)
+            {
+                if (game_window == nullptr || !IsWindow(game_window) || (fg != game_window && ms(t_find, t_wake) > 250.0))
+                {
+                    game_window = FindGameWindow(game_pid);
+                    t_find = t_wake;
+                }
+                if (game_window != nullptr && fg != game_window && IsWindowVisible(fg) && !IsIconic(fg))
+                {
+                    RECT a = {}, b = {};
+                    char cls[64] = "";
+                    GetClassNameA(fg, cls, sizeof cls);
+                    if (strncmp(cls, "MGPU_", 5) != 0 && GetWindowRect(fg, &a) && GetWindowRect(game_window, &b))
+                    {
+                        const LONGLONG fa = static_cast<LONGLONG>(a.right - a.left) * static_cast<LONGLONG>(a.bottom - a.top);
+                        const LONGLONG ga = static_cast<LONGLONG>(b.right - b.left) * static_cast<LONGLONG>(b.bottom - b.top);
+                        popup = fa >= 20000 && fa * 10 < ga * 9;
+                        if (popup && !front_popup)
+                            Log("in front: a window of the game's own that is not its picture (class %s, %ldx%ld; the picture window is %ldx%ld): "
+                                "this window steps aside so that it can be seen", cls, static_cast<long>(a.right - a.left),
+                                static_cast<long>(a.bottom - a.top), static_cast<long>(b.right - b.left), static_cast<long>(b.bottom - b.top));
+                    }
+                }
+                if (popup) front = 3;
+                else if (front_popup) Log("in front: the game's picture window again");
+            }
+            if (front != 0) front_popup = popup;
             if (front != g_front) { g_front = front; Note(2, 0, static_cast<unsigned char>(front)); }
             hot_set(front == 1 || front == 2);
             if (front == 2)
@@ -3011,7 +3049,7 @@ int main(int argc, char **argv)
             else away_since = 0;
             away = front == 3 && ms(away_since, t_wake) > 250.0;
             // The panel is open and another program is in front: the user went elsewhere. The panel closes.
-            if (away && g_panel) panel_set(false, "another program is in front");
+            if (away && g_panel) panel_set(false, front_popup ? "a window of the game's own is in front" : "another program is in front");
             if (away && visible)
             {
                 ShowWindow(g_window, SW_HIDE); Mark("the window hidden");
@@ -3851,7 +3889,7 @@ int main(int argc, char **argv)
                 st_mult.mean(), count_have ? "from the swap chain's present count" : "NOT KNOWN: the present count is not readable",
                 hdr->render_lat_us / 1000.0, hdr->pre_lat_us / 1000.0,
                 period_ema_ms * ((mult_ema < 1.0 ? 1.0 : mult_ema) - 1.0) / (mult_ema < 1.0 ? 1.0 : mult_ema),
-                front == 1 ? "the game" : (front == 2 ? "THIS PROGRAM" : (front == 3 ? "another program, window class " : "nothing")),
+                front == 1 ? "the game" : (front == 2 ? "THIS PROGRAM" : (front == 3 ? (front_popup ? "a window of the game's own, class " : "another program, window class ") : "nothing")),
                 front == 3 ? front_class : "", "", gave_back, away_hides, g_panel ? "OPEN" : "closed", panel_opens, repeats, keys_hotkey, keys_watched, g_runtimes);
             hdr->host_lat_us = static_cast<int64_t>(st_total.mean() * 1000.0);
             rep_presented = presented;

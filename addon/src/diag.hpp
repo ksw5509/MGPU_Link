@@ -21,6 +21,9 @@ namespace mgpu::diag
     void warn (const char *line);   // reshade::log::level::warning, via the queue when it runs
     void error(const char *line);   // reshade::log::level::error, via the queue when it runs
 
+    // MGPU Link (2026-12-07): LogFull=1 in mgpu.ini - every info line is written (see THE FILE IS KEPT SMALL in diag.cpp)
+    void set_full(int on);
+
     void info_direct (const char *line);   // written now, on this thread
     void warn_direct (const char *line);
     void error_direct(const char *line);

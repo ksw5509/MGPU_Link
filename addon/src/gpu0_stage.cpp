@@ -29,6 +29,17 @@ ID3D12Resource    *g_stage = nullptr;                 // DEFAULT heap, game devi
 ID3D12CommandQueue *g_cq = nullptr;                   // COPY queue, game device
 ID3D12CommandAllocator *g_ca = nullptr;
 ID3D12GraphicsCommandList *g_cl[MAX_RING] = {};       // prerecorded: stage slot k -> gxfer slot k
+// MGPU Link (2026-12-07): the same without the slot's last region, the HUD's (see hud() in the header)
+ID3D12GraphicsCommandList *g_cl_s[MAX_RING] = {};     // prerecorded: stage slot k -> gxfer slot k, up to the HUD region
+std::atomic<unsigned long long> g_short{0ull};        // bytes of a slot before the HUD region, 0 = no such region
+std::atomic<unsigned long long> g_hud[MAX_RING];      // slot -> the frame the game's thread wrote the HUD region for
+std::atomic<unsigned long long> g_hud_sent[MAX_RING]; // slot -> the frame whose whole slot was handed to the copy queue
+// (2026-12-07) THE HUD REGION IN TILES: the slot up to 1/8 .. 7/8 of its HUD region, for a frame whose tiles fill no more
+const unsigned PARTS = 7u;
+ID3D12GraphicsCommandList *g_cl_p[MAX_RING][PARTS] = {};
+std::atomic<unsigned long long> g_hud_bytes[MAX_RING];   // slot -> the bytes of the region written for g_hud's frame, 0 = all
+unsigned long long g_part_n = 0ull, g_part_eighths = 0ull;   // slots handed over with part of the region, and the eighths they took
+unsigned long long g_short_n = 0ull;                  // slots handed over without the HUD region
 ID3D12Fence       *g_sf = nullptr;                    // game queue -> copy queue hand-off
 unsigned long long g_last = 0ull;                     // last frame handed to the copy queue
 unsigned long long g_submits = 0ull, g_fail = 0ull, g_bp_waits = 0ull;
@@ -97,7 +108,17 @@ void free_all()
 {
     g_up.store(false, std::memory_order_relaxed);
     for (unsigned k = 0; k < MAX_RING; ++k)
+    {
         if (g_cl[k] != nullptr) { g_cl[k]->Release(); g_cl[k] = nullptr; }
+        if (g_cl_s[k] != nullptr) { g_cl_s[k]->Release(); g_cl_s[k] = nullptr; }
+        for (unsigned c = 0; c < PARTS; ++c)
+            if (g_cl_p[k][c] != nullptr) { g_cl_p[k][c]->Release(); g_cl_p[k][c] = nullptr; }
+        g_hud_bytes[k].store(0ull, std::memory_order_relaxed);
+        g_hud[k].store(0ull, std::memory_order_relaxed);
+        g_hud_sent[k].store(0ull, std::memory_order_relaxed);
+    }
+    g_short.store(0ull, std::memory_order_relaxed);
+    g_short_n = 0ull; g_part_n = 0ull; g_part_eighths = 0ull;
     if (g_cts != nullptr) { g_cts->Release(); g_cts = nullptr; }
     if (g_tsrb != nullptr)
     {
@@ -136,7 +157,8 @@ void dma_sample(ID3D12Fence *gfence)
 } // namespace
 
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
-         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring)
+         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring,
+         unsigned long long hud_off)
 {
     free_all();
     if (!read_key()) return false;   // key absent / 0: the module does not exist
@@ -214,6 +236,45 @@ bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
             g_cl[k]->ResolveQueryData(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u, 2, g_tsrb, (UINT64)k * 16ull);
         }
         h = g_cl[k]->Close();
+        // the same slot without its last region (the HUD's): for a frame the game's thread wrote no HUD region for
+        if (SUCCEEDED(h) && hud_off != 0ull && hud_off < slot_bytes)
+        {
+            h = gdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, g_ca, nullptr, IID_PPV_ARGS(&g_cl_s[k]));
+            if (FAILED(h)) break;
+            if (g_cts != nullptr) g_cl_s[k]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u);
+            g_cl_s[k]->CopyBufferRegion(gxfer, off, g_stage, off, hud_off);
+            if (g_cts != nullptr)
+            {
+                g_cl_s[k]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u + 1u);
+                g_cl_s[k]->ResolveQueryData(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u, 2, g_tsrb, (UINT64)k * 16ull);
+            }
+            h = g_cl_s[k]->Close();
+            // (2026-12-07) and up to each eighth of that region, for a frame whose HUD crossed in tiles
+            const UINT64 region = slot_bytes - hud_off;
+            for (unsigned c = 0; c < PARTS && SUCCEEDED(h); ++c)
+            {
+                h = gdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, g_ca, nullptr, IID_PPV_ARGS(&g_cl_p[k][c]));
+                if (FAILED(h)) break;
+                UINT64 len = hud_off + (region * (UINT64)(c + 1u) + 7ull) / 8ull;
+                if (len > slot_bytes) len = slot_bytes;
+                if (g_cts != nullptr) g_cl_p[k][c]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u);
+                g_cl_p[k][c]->CopyBufferRegion(gxfer, off, g_stage, off, len);
+                if (g_cts != nullptr)
+                {
+                    g_cl_p[k][c]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u + 1u);
+                    g_cl_p[k][c]->ResolveQueryData(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u, 2, g_tsrb, (UINT64)k * 16ull);
+                }
+                h = g_cl_p[k][c]->Close();
+            }
+        }
+    }
+    if (SUCCEEDED(h) && hud_off != 0ull && hud_off < slot_bytes)
+    {
+        g_short.store(hud_off, std::memory_order_release);
+        snprintf(line, sizeof line,
+                 "[MGPU][R333] THE HUD REGION CROSSES ONLY WHEN IT WAS WRITTEN: a frame without one crosses %llu of the slot's "
+                 "%llu bytes.", hud_off, slot_bytes);
+        mgpu::diag::info(line);
     }
 
     if (FAILED(h))
@@ -272,7 +333,31 @@ bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f)
     mgpu::latsplit::sig(f, g_sf, gfence);   // R402: the time of this hand-over; nothing else
     ID3D12CommandList *ls[MAX_RING];
     UINT n = 0;
-    for (unsigned long long k = from; k <= f; ++k) ls[n++] = g_cl[(unsigned)((k - 1ull) % g_ring)];
+    const bool can_short = g_short.load(std::memory_order_relaxed) != 0ull;
+    for (unsigned long long k = from; k <= f; ++k)
+    {
+        const unsigned slot = (unsigned)((k - 1ull) % g_ring);
+        // the whole slot when the game's thread wrote the HUD region for this very frame; up to that region otherwise
+        const bool whole = !can_short || g_cl_s[slot] == nullptr || g_hud[slot].load(std::memory_order_acquire) == k;
+        ID3D12CommandList *pick = whole ? g_cl[slot] : g_cl_s[slot];
+        if (whole && can_short && g_cl_s[slot] != nullptr)
+        {   // (2026-12-07) the region in tiles: the slot up to the eighth of the region that holds what was written
+            const unsigned long long b = g_hud_bytes[slot].load(std::memory_order_acquire);
+            const unsigned long long region = g_slot_bytes - g_short.load(std::memory_order_relaxed);
+            if (b != 0ull && region != 0ull && b < region)
+            {
+                const unsigned long long c = (b * 8ull + region - 1ull) / region;   // 1..8
+                if (c >= 1ull && c <= (unsigned long long)PARTS && g_cl_p[slot][c - 1ull] != nullptr)
+                {
+                    pick = g_cl_p[slot][c - 1ull];
+                    ++g_part_n; g_part_eighths += c;
+                }
+            }
+        }
+        ls[n++] = pick;
+        g_hud_sent[slot].store(whole ? k : 0ull, std::memory_order_release);
+        if (!whole) ++g_short_n;
+    }
     g_cq->ExecuteCommandLists(n, ls);
     const bool ok = SUCCEEDED(g_cq->Signal(gfence, f));
     if (!ok) ++g_fail;
@@ -292,18 +377,31 @@ bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f)
     if (f >= g_report_at)
     {
         g_report_at = f + 1200ull;
-        char line[520];
+        char line[760];
         snprintf(line, sizeof line,
-                 "[MGPU][R333] StageCopy f=%llu: slots staged %llu | failures %llu | back-pressure waits armed "
+                 "[MGPU][R333] StageCopy f=%llu: slots staged %llu (without the HUD region %llu, with part of it %llu - %.1f eighths of it a slot) | failures %llu | back-pressure waits armed "
                  "behind the DMA %llu | staging DMA %s%.2f ms mean, %.2f ms max over %u sampled slots (off the "
                  "game's queue; -1 = not measured). In-frame GPU 0 copy ms: Gpu0Timers=1.",
-                 f, g_submits, g_fail, g_bp_waits,
+                 f, g_submits, g_short_n, g_part_n, g_part_n != 0ull ? (double)g_part_eighths / (double)g_part_n : 0.0, g_fail, g_bp_waits,
                  (g_dma_n != 0u) ? "" : "n/a ", (g_dma_n != 0u) ? g_dma_sum / (double)g_dma_n : -1.0,
                  (g_dma_n != 0u) ? g_dma_max : -1.0, g_dma_n);
         mgpu::diag::info(line);
         g_dma_sum = g_dma_max = 0.0; g_dma_n = 0u;
     }
     return ok;
+}
+
+void hud(unsigned slot, unsigned long long f, unsigned long long bytes)
+{
+    if (slot >= MAX_RING) return;
+    g_hud_bytes[slot].store(bytes, std::memory_order_release);
+    g_hud[slot].store(f, std::memory_order_release);
+}
+
+bool hud_crossed(unsigned slot, unsigned long long f)
+{
+    if (!active() || g_short.load(std::memory_order_relaxed) == 0ull || slot >= MAX_RING) return true;
+    return g_hud_sent[slot].load(std::memory_order_acquire) == f;
 }
 
 void release()

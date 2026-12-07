@@ -4395,9 +4395,91 @@ static void r335_migoto_note_once()
     mgpu::diag::warn(l);
 }
 
+// THE TAP'S FOLDER IS PUT INTO EffectSearchPaths (MGPU Link, 2026-12-07; the owner of this add-on asked for it).
+// R142 above reads the game's ReShade.ini and says what is wrong, and leaves it alone. That fault came again with
+// Wuthering Waves: ReShade put in as a file (no installer) writes EffectSearchPaths=.\ and nothing more, the game
+// runtime never sees mgpu_depth_tap.fx, the arm holds for depth for ever, the output program is never started, and
+// nothing on the screen says so. So: when a runtime begins, and mgpu_depth_tap.fx is where it ships, and none of that
+// runtime's EffectSearchPaths reaches reshade-shaders\Shaders, that one folder is ADDED to the list - nothing is taken
+// out or changed. ReShade reads its settings again when a list is set for a runtime, and effects are first loaded after
+// this event, so it holds from this very start. FixEffectPath=0 in mgpu.ini: left alone, as before.
+// The bridge's own runtime (ReShade2.ini, shipped with the folder in it) passes the test and is not touched.
+static void tap_path_into_search(reshade::api::effect_runtime *runtime)
+{
+    char want[MAX_PATH * 2] = {};
+    if (!tap_shader_dir(want, sizeof want)) return;
+    {
+        char file[MAX_PATH * 2 + 32];
+        snprintf(file, sizeof file, "%smgpu_depth_tap.fx", want);
+        wchar_t wfile[MAX_PATH * 2 + 32] = {};
+        if (MultiByteToWideChar(CP_UTF8, 0, file, -1, wfile, (int)(sizeof wfile / sizeof wfile[0])) == 0) return;
+        const DWORD at = GetFileAttributesW(wfile);
+        if (at == INVALID_FILE_ATTRIBUTES || (at & FILE_ATTRIBUTE_DIRECTORY) != 0) return;   // not where it ships: nothing to point at
+    }
+    size_t need = 0;
+    (void)reshade::get_config_value(runtime, "GENERAL", "EffectSearchPaths", nullptr, &need);
+    char list[4096] = {};
+    if (need > sizeof list - 64) return;   // a list this long is not rewritten: it could not be read whole
+    size_t got_n = sizeof list - 64;
+    const bool got = reshade::get_config_value(runtime, "GENERAL", "EffectSearchPaths", list, &got_n);
+    if (!got) got_n = 0;
+    // each entry ends with a 0; does one of them reach the folder?
+    for (size_t i = 0; i < got_n;)
+    {
+        const char *e = list + i;
+        const size_t len = strlen(e);
+        char low[MAX_PATH * 2] = {};
+        for (size_t k = 0; k < len && k + 1 < sizeof low; ++k)
+        {
+            char c = e[k];
+            if (c == '/') c = '\\';
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            low[k] = c;
+        }
+        if (strstr(low, "reshade-shaders\\shaders") != nullptr) return;   // it does: nothing to do
+        i += len + 1;
+    }
+    static int fix = -1;
+    if (fix < 0) fix = u26_ini_int("FixEffectPath", 1, 0, 1);
+    if (fix == 0)
+    {
+        mgpu::diag::warn("[MGPU][LINK] EffectSearchPaths of this ReShade runtime does not reach reshade-shaders\\Shaders, where "
+                         "mgpu_depth_tap.fx is. FixEffectPath=0 in mgpu.ini: left as it is.");
+        return;
+    }
+    // beside ReShade (the usual place): the folder as ReShade's own installer writes it; elsewhere: in full
+    char add[MAX_PATH * 2 + 8] = ".\\reshade-shaders\\Shaders\\**";
+    {
+        char rs[MAX_PATH * 2] = {};
+        size_t rn = sizeof rs - 2;
+        reshade::get_reshade_base_path(rs, &rn);
+        size_t rl = strlen(rs);
+        if (rl != 0 && rs[rl - 1] != '\\' && rl + 1 < sizeof rs) { rs[rl] = '\\'; rs[rl + 1] = 0; ++rl; }
+        char here[MAX_PATH * 2 + 32];
+        snprintf(here, sizeof here, "%sreshade-shaders\\Shaders\\", rs);
+        if (rl == 0 || _stricmp(here, want) != 0) snprintf(add, sizeof add, "%s**", want);
+    }
+    size_t n = got_n;
+    if (n == 0)
+    {   // no list in the file: ReShade's own default is the folder of the game, kept
+        memcpy(list, ".\\", 3); n = 3;   // ".\" and its 0
+    }
+    const size_t al = strlen(add);
+    if (n + al + 2 > sizeof list) return;
+    memcpy(list + n, add, al + 1);
+    n += al;   // the last entry's 0 is not counted: the list ends there
+    reshade::set_config_value(runtime, "GENERAL", "EffectSearchPaths", list, n);
+    char l[900];
+    snprintf(l, sizeof l, "[MGPU][LINK] EffectSearchPaths of this ReShade runtime did not reach the folder mgpu_depth_tap.fx is in (%s). "
+             "Added to the list: %s - nothing else in it was changed. Without it the game's depth never comes and MGPU Link does not "
+             "start. FixEffectPath=0 in mgpu.ini: not done.", want, add);
+    mgpu::diag::warn(l);
+}
+
 static void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
 {
     if (runtime == nullptr) return;
+    tap_path_into_search(runtime);   // (2026-12-07) before the effects are first loaded
     r334_sync_guard_once(runtime);   // R334: before the D3D12 filter - SoD2 is a D3D11 title
     r335_migoto_note_once();         // R335
     reshade::api::device *dev = runtime->get_device();
@@ -5586,6 +5668,10 @@ static void on_present(reshade::api::command_queue *queue,
     if (swapchain != nullptr &&
         reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) == g_r353_game_chain.load(std::memory_order_relaxed))
     {
+        {   // LogFull=1: every line of the log again (2026-12-07, see THE FILE IS KEPT SMALL in diag.cpp); read once
+            static int log_full = -1;
+            if (log_full < 0) { log_full = u26_ini_int("LogFull", 0, 0, 1); mgpu::diag::set_full(log_full); }
+        }
         hlfind::on_game_present(swapchain);
         ptrwatch::on_game_present();
         inwatch::on_game_present(swapchain);

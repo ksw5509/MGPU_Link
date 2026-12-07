@@ -54,8 +54,22 @@ namespace mgpu::stage
 {
 // At arm, after gxfer and gfence exist. `ring` is stream_state::RING. Reads the key.
 // True when StageCopy is UP; false when off or when it failed to come up (then off).
+// `hud_off` (MGPU Link, 2026-12-07): where the HUD region begins in a slot - the last region of it - or 0 when the slot
+// has none. With it, a frame for which hud() was not called crosses WITHOUT that region (see hud()).
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
-         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring);
+         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring,
+         unsigned long long hud_off = 0ull);
+
+// THE HUD REGION CROSSES ONLY WHEN IT WAS WRITTEN (MGPU Link, 2026-12-07). The slot's last region is the HUD-less frame
+// or the HUD layer, as large as the picture (33 MiB at 4K). The whole slot crossed every frame, written or not - with
+// the search for a HUD layer on in a game that has none, that was a picture's worth of nothing a frame.
+// hud(slot, f): the game's thread has copied the region for frame f into this slot (one store). Then, and only then,
+// the whole slot crosses for f; otherwise the slot up to the region. hud_crossed(slot, f): whether it did - the far
+// side reads the region only then. Both true/no-ops when StageCopy is off (the game's list writes the heap itself).
+// `bytes` (2026-12-07, THE HUD REGION IN TILES): the game's thread wrote only the first `bytes` of the region (tiles,
+// packed from its start); 0 = all of it. The slot then crosses up to the next eighth of the region that holds them.
+void hud(unsigned slot, unsigned long long f, unsigned long long bytes = 0ull);
+bool hud_crossed(unsigned slot, unsigned long long f);
 
 // One relaxed load.
 bool active();

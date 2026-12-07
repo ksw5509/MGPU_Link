@@ -61,6 +61,13 @@ unsigned g_held = 0;                    // frames record() waited for vectors an
 ID3D12Resource *g_col[RING] = {}, *g_dep[RING] = {}, *g_mv[RING] = {};
 HANDLE g_hcol[RING] = {}, g_hdep[RING] = {}, g_hmv[RING] = {};
 ID3D12Resource *g_hl[RING] = {};        // THE HUD-LESS FRAME (h<k>): like c<k>; null = none this session
+// THE HUD REGION IN TILES (2026-12-07)
+static_assert(HL_TILE_PX == MGPU_LINK_TILE_PX && HL_TILE_WORDS == MGPU_LINK_TILE_WORDS, "the tiles of host_link.hpp and of the protocol");
+ID3D12Resource *g_hl_zero = nullptr;    // a texture like h<k> that is never written: nothing, for the UI layer's tiles
+std::atomic<unsigned> g_tile_on{0u};    // the output program's word, as record() last read it (the game's thread reads these)
+std::atomic<unsigned> g_tile_bits[HL_TILE_WORDS];
+std::atomic<int> g_tile_broken{0};      // 1 = a piece of it could not be done here: the region crosses whole for the rest of the run
+unsigned long long g_tile_frames = 0;
 HANDLE g_hhl[RING] = {};
 unsigned long long g_hl_sent = 0, g_hl_refused = 0;
 D3D12_RESOURCE_DESC g_dcol{}, g_ddep{}, g_dmv{};
@@ -269,6 +276,11 @@ void free_all()
         if (g_hhl[k])  { CloseHandle(g_hhl[k]);  g_hhl[k] = nullptr; }
         if (g_hl[k])  { g_hl[k]->Release();  g_hl[k] = nullptr; }
         if (g_col[k]) { g_col[k]->Release(); g_col[k] = nullptr; }
+    }
+    g_tile_on.store(0u, std::memory_order_relaxed);
+    if (g_hl_zero) { g_hl_zero->Release(); g_hl_zero = nullptr; }
+    for (unsigned k = 0; k < RING; ++k)
+    {
         if (g_dep[k]) { g_dep[k]->Release(); g_dep[k] = nullptr; }
         if (g_mv[k])  { g_mv[k]->Release();  g_mv[k] = nullptr; }
     }
@@ -352,7 +364,7 @@ bool bring_up(ID3D12CommandQueue *nq, ID3D12Resource *nr_final, ID3D12Resource *
             complain("the HUD-less frame's shared textures could not be made (the line above says why): the frames go without it.");
         }
     }
-    g_hl_sent = 0; g_hl_refused = 0;
+    g_hl_sent = 0; g_hl_refused = 0; g_tile_frames = 0;
     nq->AddRef(); g_nq = nq;
 
     const LUID luid = g_dev->GetAdapterLuid();
@@ -638,6 +650,11 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12CommandQueue *nq, ID3D12Resourc
 {
     if (!on() || cl == nullptr || nr_final == nullptr) return;
     if (!g_up && !bring_up(nq, nr_final, mvec, depth)) return;
+    if (g_hdr != nullptr)
+    {   // THE HUD REGION IN TILES: the output program's word, kept for the game's thread (it does not touch the header)
+        for (unsigned i = 0; i < HL_TILE_WORDS; ++i) g_tile_bits[i].store(g_hdr->hl_tile_bits[i], std::memory_order_relaxed);
+        g_tile_on.store(g_hdr->hl_tile_on != 0u && g_tile_broken.load(std::memory_order_relaxed) == 0 ? 1u : 0u, std::memory_order_release);
+    }
     // A set that was recorded and never published (the present gate did not pass) is simply written again: g_n has
     // not moved, so this is the same set, and the host has not been told about it.
     if (!same_shape(nr_final->GetDesc(), g_dcol))
@@ -748,6 +765,82 @@ void record_hl(ID3D12GraphicsCommandList *cl, ID3D12Resource *xfer, unsigned lon
     else if (g_hl_sent == 1ull)
         say("THE HUD-LESS FRAME: the first one goes to the output program with frame %llu (the game's picture right after its "
             "tone mapping, before the HUD). LinkHudLess=0 in mgpu.ini (or the output side's panel) stops it at the next start.", g_rec_frame);
+}
+
+// THE HUD REGION IN TILES (2026-12-07): see host_link.hpp
+bool hl_tiles(unsigned *bits)
+{
+    if (bits == nullptr || g_tile_on.load(std::memory_order_acquire) == 0u) return false;
+    for (unsigned i = 0; i < HL_TILE_WORDS; ++i) bits[i] = g_tile_bits[i].load(std::memory_order_relaxed);
+    return true;
+}
+void record_hl_tiles(ID3D12GraphicsCommandList *cl, ID3D12Resource *xfer, unsigned long long at,
+                     const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &fp, const hl_rect *r, unsigned n, unsigned long long bytes)
+{
+    if (!on() || !g_up || !g_pending || cl == nullptr || xfer == nullptr || g_hdr == nullptr || r == nullptr || n == 0u) return;
+    const unsigned k = g_slot;
+    if (k >= RING || g_hl[k] == nullptr || g_col[k] == nullptr) return;
+    if ((unsigned)fp.Footprint.Width != (unsigned)g_dcol.Width || fp.Footprint.Height != g_dcol.Height ||
+        fp.Footprint.Format != g_dcol.Format)
+    {
+        if (++g_hl_refused <= 3ull)
+            complain("the HUD-less frame in the slot is %ux%u format %u, the shared textures %llux%u format %u: not sent.",
+                     fp.Footprint.Width, fp.Footprint.Height, (unsigned)fp.Footprint.Format,
+                     (unsigned long long)g_dcol.Width, g_dcol.Height, (unsigned)g_dcol.Format);
+        return;
+    }
+    const bool ui = hl_is_ui();
+    if (ui && g_hl_zero == nullptr)
+    {   // nothing, as large as the frame: made once, never written (a new texture's memory is zero)
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC zd = g_dcol;
+        zd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const HRESULT zh = g_dev != nullptr ? g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &zd, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                                             nullptr, IID_PPV_ARGS(&g_hl_zero)) : E_POINTER;
+        if (FAILED(zh) || g_hl_zero == nullptr)
+        {
+            g_hl_zero = nullptr;
+            g_tile_broken.store(1, std::memory_order_relaxed); g_tile_on.store(0u, std::memory_order_release);
+            complain("the HUD region in tiles: the empty texture for the UI layer could not be made (hr=0x%08lX). This frame goes "
+                     "without its HUD layer; from the next one the region crosses whole again, for the rest of the run.", (unsigned long)zh);
+            return;
+        }
+        g_hl_zero->SetName(L"mgpu_link: nothing (the UI layer outside its tiles)");
+    }
+    // h<k> whole first, on this card: the frame itself where no tile comes (the HUD-less frame: no HUD there, the two
+    // are equal), nothing there (the UI layer). Then the tiles over it, each from its place in the transfer buffer.
+    if (!ui) barrier(cl, g_col[k], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(cl, g_hl[k], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(g_hl[k], ui ? g_hl_zero : g_col[k]);
+    if (!ui) barrier(cl, g_col[k], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = xfer; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = fp;
+    dst.pResource = g_hl[k]; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = 0;
+    unsigned done = 0;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        const hl_rect &q = r[i];
+        if (q.w == 0u || q.h == 0u || (unsigned)q.x + q.w > (unsigned)g_dcol.Width || (unsigned)q.y + q.h > g_dcol.Height) continue;
+        src.PlacedFootprint.Offset = (UINT64)at + q.off;
+        src.PlacedFootprint.Footprint.Width = q.w; src.PlacedFootprint.Footprint.Height = q.h;
+        src.PlacedFootprint.Footprint.Depth = 1; src.PlacedFootprint.Footprint.RowPitch = q.pitch;
+        cl->CopyTextureRegion(&dst, q.x, q.y, 0, &src, nullptr);
+        ++done;
+    }
+    barrier(cl, g_hl[k], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    g_hdr->slot[k].flags |= ui ? MGPU_LINK_HAS_UI : MGPU_LINK_HAS_HUDLESS;
+    g_hdr->hl_sent = (uint32_t)++g_hl_sent;
+    g_hdr->hl_tile_bytes = (uint32_t)bytes; g_hdr->hl_tile_rects = done;
+    g_hdr->hl_tile_frames = (uint32_t)++g_tile_frames;
+    if (g_tile_frames == 1ull)
+        say("THE HUD REGION IN TILES: the first one, with frame %llu - %u piece(s), %llu bytes instead of the whole region (the output "
+            "program says where the HUD is; the rest of the picture is filled in on this card: %s). Its panel's switch turns it off at once.",
+            g_rec_frame, done, bytes, ui ? "nothing, the UI layer" : "the frame itself, the HUD-less frame");
+    if (g_hl_sent == 1ull)
+        say(ui ? "THE UI LAYER: the first one goes to the output program with frame %llu (in tiles)."
+               : "THE HUD-LESS FRAME: the first one goes to the output program with frame %llu (in tiles).", g_rec_frame);
 }
 
 bool handoff()

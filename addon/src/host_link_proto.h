@@ -11,7 +11,12 @@
 #include <stdint.h>
 
 #define MGPU_LINK_MAGIC   0x4B4C474Du   // 'MGLK'
-#define MGPU_LINK_VERSION 10u   // 10 (2026-12-05): the HUD-less frame (h<k>, MGPU_LINK_HAS_HUDLESS, hl_*)
+#define MGPU_LINK_VERSION 11u   // 10 (2026-12-05): the HUD-less frame (h<k>, MGPU_LINK_HAS_HUDLESS, hl_*)
+                                // 11 (2026-12-07): the HUD region in tiles (hl_tile_*)
+// THE HUD REGION IN TILES (2026-12-07): the frame cut into squares of this many pixels, counted row by row from the
+// top left; tile i has bit (i & 31) of word (i >> 5). A frame with more tiles than the words hold crosses whole.
+#define MGPU_LINK_TILE_PX    128u
+#define MGPU_LINK_TILE_WORDS 64u
 #define MGPU_LINK_RING    3u
 
 #define MGPU_LINK_HAS_DEPTH 1u
@@ -163,5 +168,16 @@ struct mgpu_link_header
     // c<k>, for the frames whose slot carries MGPU_LINK_HAS_HUDLESS. hl_fmt 0: there are no h<k> this session.
     uint32_t hl_fmt, hl_w, hl_h;
     volatile uint32_t hl_sent;         // add-on -> host, for the host's log and panel: frames that carried it so far
+    // THE HUD REGION IN TILES (2026-12-07). h<k> is as large as the frame (33 MiB at 4K) and crossed between the cards
+    // whole, for a HUD that covers a few percent of it. The output program measures, tile by tile, where h<k> holds
+    // HUD (its HUD-less step counts the pixels anyway) and says so here; the add-on then carries those tiles alone,
+    // plus a sixteenth of the others in turn (so that a HUD mark that appears elsewhere is seen within 16 frames), and
+    // fills the rest of h<k> on the output card: with the frame itself (the HUD-less frame: no HUD there, so the two
+    // are equal) or with nothing (the UI layer). h<k> is whole either way - the output program reads it as before.
+    volatile uint32_t hl_tile_on;      // host -> add-on: 1 = hl_tile_bits is to be followed, 0 = the region crosses whole
+    volatile uint32_t hl_tile_frames;  // add-on -> host, for its log and panel: frames whose region crossed in tiles so far
+    volatile uint32_t hl_tile_bytes;   // add-on -> host: the bytes that crossed for the newest of them (the whole region: width x height x 4)
+    volatile uint32_t hl_tile_rects;   // add-on -> host: the pieces they crossed in
+    volatile uint32_t hl_tile_bits[MGPU_LINK_TILE_WORDS];   // host -> add-on: the tiles that hold HUD (word by word; a mix of two sets for a frame does no harm)
 };
 #pragma pack(pop)

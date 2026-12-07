@@ -10967,6 +10967,15 @@ namespace
         std::atomic<bool> hl_live{false};
         std::atomic<unsigned long long> hl_slot_frame[16];
         std::atomic<unsigned long long> hl_copies{0}, hl_busy{0}, hl_refused{0}, hl_taken{0};
+        // THE HUD REGION IN TILES (2026-12-07; host_link_proto.h says what it is). The pieces the game's thread packed
+        // into the slot's region for the frame in hl_slot_frame: n = 0 means the whole region, as before. Written by
+        // the game's thread with hl_slot_frame at 0 meanwhile; the consumer copies it out and looks at hl_slot_frame
+        // again afterwards.
+        static const unsigned HL_RECTS = 384u;
+        struct hl_layout { unsigned n = 0; unsigned long long bytes = 0; mgpu::hostlink::hl_rect r[HL_RECTS]; };
+        hl_layout hl_lay[16];
+        unsigned hl_scan = 0;                              // where the turn of the tiles without HUD stands (the game's thread)
+        std::atomic<unsigned long long> hl_tiled{0}, hl_tiled_bytes{0}, hl_tiled_rects{0}, hl_tiled_over{0};
         std::atomic<unsigned> hl_ref_w{0}, hl_ref_h{0}, hl_ref_fmt{0};
         unsigned depth_w = 0, depth_h = 0, depth_format = 0;
         unsigned long long depth_valid_frames = 0, depth_invalid_frames = 0;
@@ -22285,6 +22294,10 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         for (unsigned q = 0; q < 16u; ++q) s.hl_slot_frame[q].store(0ull, std::memory_order_relaxed);
         s.hl_copies.store(0ull, std::memory_order_relaxed); s.hl_busy.store(0ull, std::memory_order_relaxed);
         s.hl_refused.store(0ull, std::memory_order_relaxed); s.hl_taken.store(0ull, std::memory_order_relaxed);
+        for (unsigned q = 0; q < 16u; ++q) { s.hl_lay[q].n = 0u; s.hl_lay[q].bytes = 0ull; }
+        s.hl_scan = 0u;
+        s.hl_tiled.store(0ull, std::memory_order_relaxed); s.hl_tiled_bytes.store(0ull, std::memory_order_relaxed);
+        s.hl_tiled_rects.store(0ull, std::memory_order_relaxed); s.hl_tiled_over.store(0ull, std::memory_order_relaxed);
         if (mgpu::hostlink::hudless_wanted() && !mgpu::hostlink::hl_source_known())
             mgpu::diag::info("[MGPU][LINK] THE HUD-LESS FRAME: no way to it is known in this game (the only one so far: Crimson Desert's "
                              "tone mapping shader, not created here before the arm) - no region in the slot, nothing extra crosses.");
@@ -22353,7 +22366,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                                          &s.gfence_share);
         // R333 (StageCopy=1 only): the GPU 0 staging ring + copy queue. Never fails the arm; turns itself
         // off on its own failure. Off: nothing is built, dst() is gxfer, signal() is the old call.
-        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING);
+        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, s.hl_off);   // 2026-12-07: the HUD region crosses only when written
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
         // R300h (T1.16a, Gpu0Timers=1 only): GPU 0 timestamps on the game's device. A failure only turns
         // the measurement off. Read from the key here, not from a module configured later (Dom's T1.16 defect).
@@ -23827,17 +23840,93 @@ bool stream_hl_copy(void *cmd_list_v, unsigned long long res, unsigned w, unsign
     cd.PlacedFootprint = s.fp;
     cd.PlacedFootprint.Offset = (UINT64)slot * s.slot_bytes + s.hl_off;
     if (ui) cd.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)fmt;
-    gl->CopyTextureRegion(&cd, 0, 0, 0, &cs, nullptr);
+    // THE HUD REGION IN TILES (2026-12-07). With the output program's word on where the HUD is: those tiles, and a
+    // sixteenth of all tiles in turn (a HUD mark that appears elsewhere is seen by the output program within 16
+    // frames), packed from the region's start - each run of neighbours in a row is one piece, its rows as wide as the
+    // run. More than 5/8 of the region that way (a menu over everything): the whole region, as before.
+    stream_state::hl_layout &lay = s.hl_lay[slot];
+    s.hl_slot_frame[slot].store(0ull, std::memory_order_release);   // the layout below is being written
+    lay.n = 0u; lay.bytes = 0ull;
+    {
+        unsigned bits[mgpu::hostlink::HL_TILE_WORDS];
+        const unsigned T = mgpu::hostlink::HL_TILE_PX;
+        const unsigned cols = (s.width + T - 1u) / T, rows = (s.height + T - 1u) / T, total = cols * rows;
+        const unsigned bpp = s.fp.Footprint.Width != 0u ? s.fp.Footprint.RowPitch / s.fp.Footprint.Width : 0u;
+        if (total != 0u && total <= mgpu::hostlink::HL_TILE_WORDS * 32u && bpp != 0u && s.width <= 65535u && s.height <= 65535u &&
+            mgpu::hostlink::hl_tiles(bits))
+        {
+            const unsigned per = (total + 15u) / 16u;
+            const unsigned start = s.hl_scan % total;
+            s.hl_scan = (start + per) % total;
+            const auto want = [&](unsigned i) -> bool
+            {
+                if (((bits[i >> 5] >> (i & 31u)) & 1u) != 0u) return true;
+                return (i + total - start) % total < per;   // its turn
+            };
+            const unsigned long long cap = (unsigned long long)s.payload_bytes * 5ull / 8ull;
+            unsigned long long off = 0ull;
+            unsigned n = 0u;
+            bool fits = true;
+            for (unsigned r = 0; r < rows && fits; ++r)
+            {
+                unsigned c = 0;
+                while (c < cols)
+                {
+                    if (!want(r * cols + c)) { ++c; continue; }
+                    const unsigned c0 = c;
+                    while (c < cols && want(r * cols + c)) ++c;
+                    const unsigned x = c0 * T, y = r * T;
+                    const unsigned x1 = (c * T < s.width) ? c * T : s.width, y1 = ((r + 1u) * T < s.height) ? (r + 1u) * T : s.height;
+                    const unsigned w = x1 - x, h = y1 - y;
+                    const unsigned pitch = (w * bpp + 255u) & ~255u;
+                    const unsigned long long size = (unsigned long long)pitch * (h - 1u) + (unsigned long long)w * bpp;
+                    off = (off + 511ull) & ~511ull;
+                    if (n >= stream_state::HL_RECTS || off + size > cap) { fits = false; break; }
+                    mgpu::hostlink::hl_rect &q = lay.r[n++];
+                    q.x = (unsigned short)x; q.y = (unsigned short)y; q.w = (unsigned short)w; q.h = (unsigned short)h;
+                    q.off = (unsigned)off; q.pitch = pitch;
+                    off += size;
+                }
+            }
+            if (fits && n != 0u) { lay.n = n; lay.bytes = off; }
+            else s.hl_tiled_over.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+    if (lay.n == 0u)
+    {
+        gl->CopyTextureRegion(&cd, 0, 0, 0, &cs, nullptr);
+        mgpu::stage::hud(slot, fi);   // (2026-12-07) this frame's slot crosses whole; one without this call crosses without the region
+    }
+    else
+    {
+        const UINT64 base = cd.PlacedFootprint.Offset;
+        for (unsigned i = 0; i < lay.n; ++i)
+        {
+            const mgpu::hostlink::hl_rect &q = lay.r[i];
+            cd.PlacedFootprint.Offset = base + q.off;
+            cd.PlacedFootprint.Footprint.Width = q.w; cd.PlacedFootprint.Footprint.Height = q.h;
+            cd.PlacedFootprint.Footprint.Depth = 1; cd.PlacedFootprint.Footprint.RowPitch = q.pitch;
+            D3D12_BOX box{};
+            box.left = q.x; box.top = q.y; box.front = 0; box.right = (UINT)q.x + q.w; box.bottom = (UINT)q.y + q.h; box.back = 1;
+            gl->CopyTextureRegion(&cd, 0, 0, 0, &cs, &box);
+        }
+        mgpu::stage::hud(slot, fi, lay.bytes);   // the slot crosses up to the eighth of the region that holds these
+        s.hl_tiled.fetch_add(1ull, std::memory_order_relaxed);
+        s.hl_tiled_bytes.store(lay.bytes, std::memory_order_relaxed); s.hl_tiled_rects.store(lay.n, std::memory_order_relaxed);
+    }
     s.hl_slot_frame[slot].store(fi, std::memory_order_release);
     const unsigned long long n = s.hl_copies.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     if (n == 1ull || (n % 6000ull) == 0ull)
     {
-        char l[320];
+        char l[480];
         snprintf(l, sizeof l, "[MGPU][LINK] THE HUD-LESS FRAME: %llu copied in the game's commands so far (this one for frame %llu, "
-                 "%ux%u format %u) | not copied: lock busy %llu, another size or format %llu (last %ux%u format %u) | taken over %llu.",
+                 "%ux%u format %u) | not copied: lock busy %llu, another size or format %llu (last %ux%u format %u) | taken over %llu | "
+                 "in tiles %llu (the last: %llu bytes in %llu pieces; too much for tiles %llu).",
                  n, fi, w, h, fmt, s.hl_busy.load(std::memory_order_relaxed), s.hl_refused.load(std::memory_order_relaxed),
                  s.hl_ref_w.load(std::memory_order_relaxed), s.hl_ref_h.load(std::memory_order_relaxed),
-                 s.hl_ref_fmt.load(std::memory_order_relaxed), s.hl_taken.load(std::memory_order_relaxed));
+                 s.hl_ref_fmt.load(std::memory_order_relaxed), s.hl_taken.load(std::memory_order_relaxed),
+                 s.hl_tiled.load(std::memory_order_relaxed), s.hl_tiled_bytes.load(std::memory_order_relaxed),
+                 s.hl_tiled_rects.load(std::memory_order_relaxed), s.hl_tiled_over.load(std::memory_order_relaxed));
         mgpu::diag::info(l);
     }
     return true;
@@ -29282,12 +29371,26 @@ void stream_poll()
                                            depth_here ? s.tex_depth[ii] : nullptr,
                                            mv_el_frame, f);
                     // THE HUD-LESS FRAME: only when the game's thread copied it for THIS frame into this frame's slot
+                    // (2026-12-07) ... and the region did cross with it (a slot whose region was not written crosses without it)
                     if (s.hl_off != 0 && s.nxfer != nullptr &&
-                        s.hl_slot_frame[(unsigned)((f - 1ull) % stream_state::RING)].load(std::memory_order_acquire) == f)
+                        s.hl_slot_frame[(unsigned)((f - 1ull) % stream_state::RING)].load(std::memory_order_acquire) == f &&
+                        mgpu::stage::hud_crossed((unsigned)((f - 1ull) % stream_state::RING), f))
                     {
-                        mgpu::hostlink::record_hl(s.nl, s.nxfer,
-                                                  (unsigned long long)((UINT64)((f - 1ull) % stream_state::RING) * s.slot_bytes + s.hl_off), s.fp);
-                        s.hl_taken.fetch_add(1ull, std::memory_order_relaxed);
+                        // (2026-12-07) THE HUD REGION IN TILES: the pieces the game's thread packed for this frame, copied
+                        // out; the slot's frame looked at again afterwards (the game's thread sets it to 0 while it writes)
+                        const unsigned hsl = (unsigned)((f - 1ull) % stream_state::RING);
+                        const unsigned long long hat = (unsigned long long)((UINT64)hsl * s.slot_bytes + s.hl_off);
+                        static mgpu::hostlink::hl_rect hl_r[stream_state::HL_RECTS];   // this thread's alone
+                        unsigned hl_n = s.hl_lay[hsl].n;
+                        if (hl_n > stream_state::HL_RECTS) hl_n = 0u;
+                        const unsigned long long hl_b = s.hl_lay[hsl].bytes;
+                        if (hl_n != 0u) memcpy(hl_r, s.hl_lay[hsl].r, (size_t)hl_n * sizeof hl_r[0]);
+                        if (s.hl_slot_frame[hsl].load(std::memory_order_acquire) == f)
+                        {
+                            if (hl_n == 0u) mgpu::hostlink::record_hl(s.nl, s.nxfer, hat, s.fp);
+                            else mgpu::hostlink::record_hl_tiles(s.nl, s.nxfer, hat, s.fp, hl_r, hl_n, hl_b);
+                            s.hl_taken.fetch_add(1ull, std::memory_order_relaxed);
+                        }
                     }
                 }
 

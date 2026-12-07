@@ -79,6 +79,19 @@ bool hl_source_known();
 // Bridge thread, right after record() of the same frame, only when that frame's slot holds the HUD-less copy: `at` is
 // its place in the transfer buffer, `fp` its layout.
 void record_hl(ID3D12GraphicsCommandList *cl, ID3D12Resource *xfer, unsigned long long at, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &fp);
+// THE HUD REGION IN TILES (2026-12-07; host_link_proto.h says what it is). The frame is cut into squares of HL_TILE_PX
+// pixels; the output program says which of them hold HUD.
+//   hl_tiles: the game's thread, at its copy. True = the output program's word is there and to be followed; `bits`
+//     (HL_TILE_WORDS words) is then the set of tiles that hold HUD. False = the region crosses whole, as before.
+//   hl_rect: one piece of the region as the game's thread packed it: the pixels x, y, w, h of the picture, at `off`
+//     bytes from the region's start, its rows `pitch` bytes apart.
+//   record_hl_tiles: in place of record_hl for such a frame. h<k> is first made whole on this card - the frame itself
+//     (the HUD-less frame) or nothing (the UI layer) - then the pieces are laid over it.
+constexpr unsigned HL_TILE_PX = 128u, HL_TILE_WORDS = 64u;
+struct hl_rect { unsigned short x, y, w, h; unsigned off, pitch; };
+bool hl_tiles(unsigned *bits);
+void record_hl_tiles(ID3D12GraphicsCommandList *cl, ID3D12Resource *xfer, unsigned long long at,
+                     const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &fp, const hl_rect *r, unsigned n, unsigned long long bytes);
 // The game's thread (dllmain's barrier event): copy `res` (now in COPY_SOURCE; `fmt` a DXGI_FORMAT) into the slot of
 // the frame being recorded. True = copied; false = not for this frame (not armed, another size or format, already done,
 // the lock busy). hl_size(): the frame's size as the stream was armed with, false before the arm. (gpu1_context.cpp)

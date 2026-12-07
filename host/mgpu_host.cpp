@@ -383,6 +383,8 @@ extern bool g_menu_fg;                         // see A MENU: FRAMES WITHOUT THE
 extern bool g_hl_enable;
 extern int g_menu_hold;
 extern bool g_ui_auto;
+extern bool g_hl_tiles;
+extern unsigned g_tile_act, g_tile_total, g_tile_bytes, g_tile_state, g_tile_whole;
 extern bool g_ui_shadow;
 extern bool g_ptr_restore;
 extern bool g_menu_hold_dirty;
@@ -925,6 +927,7 @@ bool CamLoad()
         g_hl_enable = IniGet(L"HostHudLess", 1) != 0;
     }
     g_ui_shadow = IniGet(L"HostUiShadow", 0) != 0;
+    g_hl_tiles = IniGet(L"HostHudTiles", 0) != 0;
     g_ui_auto = IniGet(L"LinkUiAuto", 0) != 0;   // the add-on's own key (it writes it when the switch is moved)
     g_ptr_restore = IniGet(L"PtrRestore", 1) != 0;   // the add-on's own key as well
     g_menu_hold = IniGet(L"HostMenuFps", 180);
@@ -948,6 +951,7 @@ void CamSave(bool on)
     IniSet(L"HostHudLess", g_hl_enable ? 1 : 0);
     IniSet(L"HostMenuFps", g_menu_hold);
     IniSet(L"HostUiShadow", g_ui_shadow ? 1 : 0);
+    IniSet(L"HostHudTiles", g_hl_tiles ? 1 : 0);
 }
 
 // The game's vectors at the depth's size (nearest texel, values untouched), as a game's own frame generation gets
@@ -1022,6 +1026,7 @@ int g_shadow[MGPU_LINK_SET_KEYS] = {};
 ULONGLONG g_shadow_until[MGPU_LINK_SET_KEYS] = {};
 // What the frame loop knows, for the tab: the display's rate and how many frames reach it per frame of the game.
 unsigned g_tab_refresh = 0, g_tab_mult = 0;
+bool g_tab_auto_rest = false;   // automatic rests: the multiplier climbs (see AUTOMATIC AND A MULTIPLIER THAT CLIMBS)
 void SendSetting(unsigned key, int value)
 {
     mgpu_link_header *h = g_hdr;
@@ -1059,7 +1064,10 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             if (ImGui::IsItemDeactivatedAfterEdit()) SendSetting(MGPU_LINK_SET_LOCK_FPS, (fps < 20 ? 20 : (fps > 240 ? 240 : fps)) * 100);
         }
         const unsigned now = h->lock_now_fps100;
-        if (now != 0u && g_tab_mult != 0u)
+        if (g_tab_auto_rest)
+            ImGui::TextWrapped("현재: 배수가 계속 올라가서(다이내믹 배수) 자동 제한을 쉬는 중입니다. 게임은 묶지 않습니다. (x%u, 디스플레이 %u Hz)",
+                               g_tab_mult, g_tab_refresh);
+        else if (now != 0u && g_tab_mult != 0u)
             ImGui::Text("현재: 게임 %.2f fps, x%u = %.1f fps (디스플레이 %u Hz)", now / 100.0, g_tab_mult,
                         now / 100.0 * g_tab_mult, g_tab_refresh);
         else if (now != 0u) ImGui::Text("현재: 게임 %.2f fps", now / 100.0);
@@ -1137,6 +1145,17 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 받은 레이어가 화면의 %.0f%%를 덮어 HUD로 보기 어렵습니다 (메뉴 화면이면 정상).", g_hl_share * 100.0);
         else ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 화면과 %.0f%%가 달라 HUD만 빠진 화면이 아닙니다 (메뉴 화면이면 정상).", g_hl_share * 100.0);
         ImGui::TextDisabled("DLSS 5를 켜면 HUD 없는 화면에 적용한 뒤 HUD를 다시 얹습니다.");
+        {   // THE HUD REGION IN TILES (2026-12-07): experimental, off unless switched on; at once
+            bool ht = g_hl_tiles;
+            if (ImGui::Checkbox("[실험적 기능] HUD가 있는 부분만 받기 (지연 줄이기)", &ht)) { g_hl_tiles = ht; CamSave(g_cam_enable); }
+            if (!g_hl_tiles) ImGui::TextDisabled("꺼짐: HUD용 화면을 통째로 받습니다. 켜면 HUD가 있는 칸만 받아 카드 사이 전송량이 줄어듭니다. 바로 적용됩니다.");
+            else if (g_tile_state == 3) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "이 해상도에서는 쓸 수 없습니다. 통째로 받습니다.");
+            else if (g_tile_state == 2)
+                ImGui::TextDisabled("사용 중. HUD가 있는 칸 %u / %u, 최근 프레임 %.1f MB (통째로는 %.1f MB)", g_tile_act, g_tile_total,
+                                    g_tile_bytes / 1048576.0, g_tile_whole / 1048576.0);
+            else ImGui::TextDisabled("기다리는 중: HUD 위치를 아직 재지 못했습니다 (HUD 화면이 오고 프레임 생성이 켜져 있어야 합니다).");
+            ImGui::TextDisabled("새로 나타난 HUD는 0.3초쯤 뒤부터 HUD로 처리됩니다. HUD가 깜빡이거나 잔상이 늘면 끄세요.");
+        }
         {   // THE UI LAYER, FOUND BY ITSELF (2026-12-06): experimental
             bool ua = g_ui_auto;
             if (ImGui::Checkbox("[실험적 기능] HUD 레이어 자동 감지 (다음 실행부터)", &ua))
@@ -1277,6 +1296,12 @@ bool g_menu_fg = true;           // the panel's switch (HostMenuFg): see A MENU:
 bool g_hl_enable = true;         // the panel's switch (HostHudLess): see THE HUD-LESS FRAME
 bool g_ui_shadow = false;        // the panel's switch (HostUiShadow): the UI layer takes in the 2 pixels around the HUD (its drop shadow)
 bool g_ui_auto = false;          // the panel's switch (LinkUiAuto, the add-on's key): THE UI LAYER, FOUND BY ITSELF (experimental)
+// THE HUD REGION IN TILES (2026-12-07; host_link_proto.h says what it is): the panel's switch (HostHudTiles, off unless
+// switched on: experimental), and for the panel: tiles that hold HUD / all tiles, the bytes the add-on's newest frame
+// carried, and 0 off, 1 waiting for a measurement, 2 followed by the add-on, 3 this frame size has too many tiles.
+bool g_hl_tiles = false;
+unsigned g_tile_act = 0, g_tile_total = 0, g_tile_bytes = 0, g_tile_state = 0, g_tile_whole = 0;
+static_assert(MGPU_LINK_TILE_PX == 128u, "the HUD-less shader takes a tile as 128 pixels (>> 7)");
 bool g_ptr_restore = true;       // the panel's switch (PtrRestore, the add-on's key): a pointer that jumps to the top left corner is put back
 int g_menu_hold = 180;           // the panel's menu rate (HostMenuFps): the game in a menu, fps; 0 = not held
 bool g_menu_hold_dirty = true;   // to be told to the add-on (once at the start, and when moved)
@@ -1574,7 +1599,7 @@ RWTexture2D<float4> gHlo : register(u0);
 RWByteAddressBuffer gCnt : register(u1);
 RWTexture2D<float4> gFin : register(u2);
 RWTexture2D<float4> gUio : register(u3);
-cbuffer params : register(b0) { uint w; uint h; float thr; uint mode; };
+cbuffer params : register(b0) { uint w; uint h; float thr; uint mode; uint cols; };
 groupshared uint gs;
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
@@ -1627,7 +1652,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0u && gs != 0u) gCnt.InterlockedAdd(0, gs);
+    if (gi == 0u && gs != 0u)
+    {
+        gCnt.InterlockedAdd(0, gs);
+        // THE HUD REGION IN TILES: the same count for the tile of 128 pixels this group of 8 lies in (cols = tiles in
+        // a row; 0 = not counted). The first thread's id is the group's corner.
+        if (cols != 0u) gCnt.InterlockedAdd(4u + 4u * ((id.y >> 7) * cols + (id.x >> 7)), gs);
+    }
 }
 )";
 struct Hl
@@ -1638,6 +1669,11 @@ struct Hl
     Ptr<ID3D12RootSignature> signature;
     Ptr<ID3D12PipelineState> pso;
     UINT step = 0, w = 0, h = 0;
+    // THE HUD REGION IN TILES: tiles in a row and all of them (0 = this frame size has more than the header's words
+    // hold: not counted); the counter holds the frame's count, then one per tile.
+    UINT tcols = 0, ttotal = 0;
+    static const UINT kCntBytes = 16384u;   // 4 + 4 x 2048 tiles, and room
+    UINT cnt_used() const { return 4u + 4u * ttotal; }
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     bool ok = false, comp_ok = false, measured = false;   // comp_ok: the relay's step (reads `fin` as a UAV) can run
     D3D12_CPU_DESCRIPTOR_HANDLE at(UINT i) const
@@ -1651,6 +1687,9 @@ struct Hl
               ID3D12Resource *const *hls)
     {
         w = fw; h = fh; fmt = format;
+        tcols = (fw + MGPU_LINK_TILE_PX - 1u) / MGPU_LINK_TILE_PX;
+        ttotal = tcols * ((fh + MGPU_LINK_TILE_PX - 1u) / MGPU_LINK_TILE_PX);
+        if (ttotal > MGPU_LINK_TILE_WORDS * 32u) { tcols = 0u; ttotal = 0u; }
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC td = {};
@@ -1662,7 +1701,7 @@ struct Hl
         hlo->SetName(L"mgpu_host: the HUD-less frame");
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = 256; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+        bd.Width = kCntBytes; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
@@ -1674,7 +1713,7 @@ struct Hl
                                                    IID_PPV_ARGS(zero.put())))) return false;
         void *zp = nullptr;
         if (FAILED(zero->Map(0, nullptr, &zp)) || zp == nullptr) return false;
-        memset(zp, 0, 256);
+        memset(zp, 0, kCntBytes);
         zero->Unmap(0, nullptr);
         D3D12_HEAP_PROPERTIES rbh = {};
         rbh.Type = D3D12_HEAP_TYPE_READBACK;
@@ -1692,7 +1731,7 @@ struct Hl
         device->CreateUnorderedAccessView(hlo.get(), nullptr, nullptr, at(8));
         D3D12_UNORDERED_ACCESS_VIEW_DESC cd = {};
         cd.Format = DXGI_FORMAT_R32_TYPELESS; cd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-        cd.Buffer.NumElements = 64; cd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        cd.Buffer.NumElements = kCntBytes / 4u; cd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         device->CreateUnorderedAccessView(cnt.get(), nullptr, &cd, at(9));
         attach_fin(device, nullptr);
         {   // 11: the UI layer's output (u3)
@@ -1720,7 +1759,7 @@ struct Hl
             root[i].DescriptorTable.pDescriptorRanges = &ranges[i];
         }
         root[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        root[3].Constants.Num32BitValues = 4;
+        root[3].Constants.Num32BitValues = 5;
         D3D12_ROOT_SIGNATURE_DESC rd = {};
         rd.NumParameters = 4; rd.pParameters = root;
         Ptr<ID3DBlob> blob, errors;
@@ -1761,9 +1800,9 @@ struct Hl
         list->SetComputeRootDescriptorTable(1, b);
         list->SetComputeRootDescriptorTable(2, c);
         const float thr = 2.5f / 1023.0f;   // a 10-bit step and a half: the same picture copied is equal to the bit
-        UINT constants[4] = { w, h, 0u, mode };
+        UINT constants[5] = { w, h, 0u, mode, tcols };
         memcpy(&constants[2], &thr, sizeof thr);
-        list->SetComputeRoot32BitConstants(3, 4, constants, 0);
+        list->SetComputeRoot32BitConstants(3, 5, constants, 0);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     }
     // The count the last in() left in the readback buffer (its frame is finished), as a share of the frame; -1 = none.
@@ -1779,6 +1818,18 @@ struct Hl
         rb->Unmap(0, &none);
         return static_cast<double>(n) / (static_cast<double>(w) * static_cast<double>(h));
     }
+    // THE HUD REGION IN TILES: the same measurement tile by tile (`out`: ttotal counts of pixels). False = none.
+    bool tiles(uint32_t *out)
+    {
+        if (!measured || ttotal == 0u || out == nullptr) return false;
+        void *p = nullptr;
+        D3D12_RANGE r = { 0, cnt_used() };
+        if (FAILED(rb->Map(0, &r, &p)) || p == nullptr) return false;
+        memcpy(out, static_cast<const char *>(p) + 4, static_cast<size_t>(ttotal) * 4u);
+        D3D12_RANGE none = { 0, 0 };
+        rb->Unmap(0, &none);
+        return true;
+    }
     // in: set k's HUD-less frame (h<k>, COMMON -> left readable; the caller puts it back at the frame's end) into hlo,
     // counting the pixels where the frame differs; the count into the readback buffer and the counter to 0 again.
     // hlo rests readable. The frame of set k is readable (kColRead).
@@ -1792,10 +1843,10 @@ struct Hl
         D3D12_RESOURCE_BARRIER b1[] = { Transition(hlo.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd),
                                         Transition(cnt.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE) };
         list->ResourceBarrier(2, b1);
-        list->CopyBufferRegion(rb.get(), 0, cnt.get(), 0, 4);
+        list->CopyBufferRegion(rb.get(), 0, cnt.get(), 0, cnt_used());
         const D3D12_RESOURCE_BARRIER b2 = Transition(cnt.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b2);
-        list->CopyBufferRegion(cnt.get(), 0, zero.get(), 0, 4);
+        list->CopyBufferRegion(cnt.get(), 0, zero.get(), 0, cnt_used());
         const D3D12_RESOURCE_BARRIER b3 = Transition(cnt.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->ResourceBarrier(1, &b3);
         measured = true;
@@ -1811,10 +1862,10 @@ struct Hl
         D3D12_RESOURCE_BARRIER b1[] = { Transition(uio.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd),
                                         Transition(cnt.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE) };
         list->ResourceBarrier(2, b1);
-        list->CopyBufferRegion(rb.get(), 0, cnt.get(), 0, 4);
+        list->CopyBufferRegion(rb.get(), 0, cnt.get(), 0, cnt_used());
         const D3D12_RESOURCE_BARRIER b2 = Transition(cnt.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b2);
-        list->CopyBufferRegion(cnt.get(), 0, zero.get(), 0, 4);
+        list->CopyBufferRegion(cnt.get(), 0, zero.get(), 0, cnt_used());
         const D3D12_RESOURCE_BARRIER b3 = Transition(cnt.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->ResourceBarrier(1, &b3);
         measured = true;
@@ -2764,6 +2815,33 @@ int main(int argc, char **argv)
     osd_start();
     const double qpf = hdr->qpc_freq > 0 ? static_cast<double>(hdr->qpc_freq) : 1.0;
     const auto ms = [&](long long a, long long b) { return static_cast<double>(b - a) * 1000.0 / qpf; };
+    // THE HUD REGION IN TILES (2026-12-07; host_link_proto.h says what it is). The HUD-less step counts, tile by tile,
+    // the pixels of h<k> that are HUD (they differ from the frame / the layer covers them). A tile that held any within
+    // the last 4 s is in the set the add-on is told; it carries those and, in turn, a sixteenth of the others - a tile
+    // it did not carry reads "no HUD" here (the add-on fills it with the frame, or with nothing), which is right for
+    // a tile outside the set. The add-on follows the set only while this side measures (hl_tile_on).
+    static uint32_t tile_cnt[MGPU_LINK_TILE_WORDS * 32u];
+    static long long tile_seen[MGPU_LINK_TILE_WORDS * 32u];
+    long long t_tile_meas = 0, t_tile_log = 0;
+    unsigned tile_lines = 0;
+    g_tile_total = hl.ok ? hl.ttotal : 0u;
+    g_tile_whole = hdr->width * hdr->height * 4u;
+    hdr->hl_tile_on = 0u;
+    const auto tiles_step = [&](long long now)
+    {
+        if (!hl.tiles(tile_cnt)) return;
+        t_tile_meas = now;
+        uint32_t nb[MGPU_LINK_TILE_WORDS] = {};
+        unsigned act = 0;
+        for (UINT i = 0; i < hl.ttotal; ++i)
+        {
+            if (tile_cnt[i] != 0u) tile_seen[i] = now;
+            if (tile_seen[i] != 0 && ms(tile_seen[i], now) < 4000.0) { nb[i >> 5] |= 1u << (i & 31u); ++act; }
+        }
+        g_tile_act = act;
+        for (UINT wd = 0; wd < MGPU_LINK_TILE_WORDS; ++wd)
+            if (hdr->hl_tile_bits[wd] != nb[wd]) hdr->hl_tile_bits[wd] = nb[wd];
+    };
     hdr->host_state = fg_ok ? 1u : 2u;
     Log("ready (%s). Waiting for frames.", fg_ok ? "with frame generation inputs" : "WITHOUT frame generation inputs");
 
@@ -2820,6 +2898,18 @@ int main(int argc, char **argv)
     // Unlock shows within about a second); the display's rate is asked every few seconds.
     unsigned mult_run_d = 0, mult_run_n = 0, mult_steady = 0, refresh_hz = 0;
     int auto_sent100 = 0, menu_sent100 = 0;
+    // AUTOMATIC AND A MULTIPLIER THAT CLIMBS (2026-12-07; a report with MFG Unlock's dynamic multiplier on a 240 Hz
+    // display). Automatic holds the game at "display rate / frames shown per game frame". A dynamic multiplier goes up
+    // when the game's rate goes down. Together: the multiplier rises, automatic lowers the game for it, the multiplier
+    // rises for that - up to the highest (x5, x6 with the game at 24, 20 fps). Seen for what it is by its order: the
+    // multiplier rose within 20 s after automatic had lowered the game for a rise before it. Then automatic rests:
+    // the game is not held (the add-on is sent the highest rate there is), and "not above the display's rate" still
+    // keeps the output under the display's. After a minute without a change of the multiplier it is tried once more
+    // (two rises by hand in a row look the same); if the multiplier climbs again, it rests until the mode is changed.
+    unsigned auto_mult_prev = 0;
+    long long t_auto_lowered = 0, t_auto_mult = 0;
+    int auto_rest = 0;                 // 0 following the multiplier, 1 resting (tried again after a quiet minute), 2 resting for good
+    bool auto_tried_again = false;
     long long t_refresh = 0;
     const auto display_hz = [&]() -> unsigned {
         MONITORINFOEXW mi = {};
@@ -3192,6 +3282,7 @@ int main(int argc, char **argv)
                     // pass - there is no picture without it): frame generation is told the HUD as UI colour and alpha
                     const double sh = hl.share();
                     if (sh >= 0.0) g_hl_share = sh;
+                    tiles_step(t_wake);   // THE HUD REGION IN TILES: the same measurement, tile by tile
                     hl.ui(list.get(), k, s_hl[k].get());
                     hl_in = true;
                     // a layer over half the frame is not a HUD (a menu drawn over everything, or - found by itself - the
@@ -3237,6 +3328,7 @@ int main(int argc, char **argv)
                 {
                     const double sh = hl.share();
                     if (sh >= 0.0) g_hl_share = sh;
+                    tiles_step(t_wake);   // THE HUD REGION IN TILES: the same measurement, tile by tile
                     hl.in(list.get(), k, s_hl[k].get());
                     hl_in = true;
                     if (g_hl_dump_req != 0 && hl_dump_at == 0ull)
@@ -3695,18 +3787,73 @@ int main(int argc, char **argv)
             if (hz != 0u && hz != refresh_hz) { Log("display: %u Hz", hz); refresh_hz = hz; }
         }
         g_tab_refresh = refresh_hz; g_tab_mult = mult_steady;
-        if (hdr->lock_mode == 2u && refresh_hz != 0u && mult_steady != 0u)
-        {
-            const int want100 = static_cast<int>(static_cast<double>(refresh_hz) / 1.04 / static_cast<double>(mult_steady) * 100.0 + 0.5);
-            if (want100 >= 1000 && want100 <= 48000 && want100 != auto_sent100)
+        {   // THE HUD REGION IN TILES: the add-on follows the set while the switch is on and this side has measured
+            // within the last second (no measurement - frame generation off, a menu without the HUD's frame - and
+            // the region crosses whole again, so the first measurement afterwards is of a whole one)
+            const bool want = g_hl_tiles && hl.ok && hl.ttotal != 0u && t_tile_meas != 0 && ms(t_tile_meas, t_wake) < 1000.0;
+            if ((hdr->hl_tile_on != 0u) != want)
             {
-                auto_sent100 = want100;
-                SendSetting(MGPU_LINK_SET_LOCK_AUTO, want100);
-                Log("game frame rate (automatic): %u Hz / 1.04 / %u frame(s) on the display per game frame = %.2f fps, sent to the add-on",
-                    refresh_hz, mult_steady, want100 / 100.0);
+                hdr->hl_tile_on = want ? 1u : 0u;
+                if (tile_lines < 40u)
+                {
+                    ++tile_lines;
+                    if (want) Log("the HUD region in tiles: ON - %u of %u tiles hold HUD; the add-on carries those and a sixteenth of the "
+                                  "others in turn (a whole region is %.1f MiB)", g_tile_act, hl.ttotal, g_tile_whole / 1048576.0);
+                    else Log("the HUD region in tiles: off - the region crosses whole (%s)",
+                             !g_hl_tiles ? "the panel's switch" : "nothing measured for a second: no HUD frame came, or frame generation is off");
+                }
+            }
+            g_tile_state = !g_hl_tiles ? 0u : (hl.ok && hl.ttotal == 0u ? 3u : (want ? 2u : 1u));
+            g_tile_bytes = hdr->hl_tile_bytes;
+            if (want && (t_tile_log == 0 || ms(t_tile_log, t_wake) > 30000.0))
+            {
+                if (t_tile_log != 0)
+                    Log("the HUD region in tiles: %u of %u tiles hold HUD; the add-on's newest frame carried %.2f MiB in %u piece(s) "
+                        "instead of %.1f MiB; %u frame(s) in tiles so far", g_tile_act, hl.ttotal, hdr->hl_tile_bytes / 1048576.0,
+                        static_cast<unsigned>(hdr->hl_tile_rects), g_tile_whole / 1048576.0, static_cast<unsigned>(hdr->hl_tile_frames));
+                t_tile_log = t_wake;
             }
         }
-        else if (hdr->lock_mode != 2u) auto_sent100 = 0;   // said again when automatic comes back
+        if (hdr->lock_mode == 2u && refresh_hz != 0u && mult_steady != 0u)
+        {
+            // see AUTOMATIC AND A MULTIPLIER THAT CLIMBS
+            if (mult_steady != auto_mult_prev)
+            {
+                if (auto_mult_prev != 0u && mult_steady > auto_mult_prev && auto_rest == 0 &&
+                    t_auto_lowered != 0 && ms(t_auto_lowered, t_wake) < 20000.0)
+                {
+                    auto_rest = auto_tried_again ? 2 : 1;
+                    Log("game frame rate (automatic): the multiplier rose again (x%u -> x%u) %.1f s after the game was lowered for the rise "
+                        "before it - a dynamic multiplier. Automatic rests%s: the game is not held, the output stays under the display's "
+                        "rate by \"not above the display's rate\".", auto_mult_prev, mult_steady, ms(t_auto_lowered, t_wake) / 1000.0,
+                        auto_rest == 2 ? " until the mode is changed" : " (tried again after a minute without a change)");
+                }
+                auto_mult_prev = mult_steady;
+                t_auto_mult = t_wake;
+            }
+            if (auto_rest == 1 && t_auto_mult != 0 && ms(t_auto_mult, t_wake) > 60000.0)
+            {
+                auto_rest = 0; auto_tried_again = true; t_auto_lowered = 0;
+                Log("game frame rate (automatic): a minute without a change of the multiplier - automatic is tried again");
+            }
+            const int want100 = auto_rest != 0 ? 48000
+                              : static_cast<int>(static_cast<double>(refresh_hz) / 1.04 / static_cast<double>(mult_steady) * 100.0 + 0.5);
+            if (want100 >= 1000 && want100 <= 48000 && want100 != auto_sent100)
+            {
+                if (auto_rest == 0 && auto_sent100 != 0 && want100 < auto_sent100) t_auto_lowered = t_wake;   // lowered for a rise
+                auto_sent100 = want100;
+                SendSetting(MGPU_LINK_SET_LOCK_AUTO, want100);
+                if (auto_rest == 0)
+                    Log("game frame rate (automatic): %u Hz / 1.04 / %u frame(s) on the display per game frame = %.2f fps, sent to the add-on",
+                        refresh_hz, mult_steady, want100 / 100.0);
+            }
+        }
+        else if (hdr->lock_mode != 2u)
+        {
+            auto_sent100 = 0;   // said again when automatic comes back
+            auto_rest = 0; auto_tried_again = false; auto_mult_prev = 0; t_auto_lowered = 0;   // and it follows the multiplier again
+        }
+        g_tab_auto_rest = hdr->lock_mode == 2u && auto_rest != 0;
         if (g_menu_hold_dirty)
         {
             g_menu_hold_dirty = false;

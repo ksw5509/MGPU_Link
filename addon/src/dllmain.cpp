@@ -1808,10 +1808,42 @@ static int mgpu_game_is_native(int *out_quality = nullptr)
 static void draw_link_note(reshade::api::effect_runtime *)
 {
     ImGui::TextUnformatted("MGPU Link");
+    // THE OUTPUT PROGRAM, STARTED AGAIN (2026-12-08): why it stopped, and what happens next
+    const mgpu::hostlink::lost_info li = mgpu::hostlink::lost();
+    char why[200] = "";
+    switch (li.why)
+    {
+    case 1: snprintf(why, sizeof why, "출력 프로그램이 종료됨 (코드 %u)", li.code); break;
+    case 2: snprintf(why, sizeof why, "출력 프로그램이 오류를 보고하고 종료됨"); break;
+    case 3: snprintf(why, sizeof why, "출력 프로그램이 30초 동안 화면을 내보내지 못해 강제 종료함"); break;
+    case 4: snprintf(why, sizeof why, "출력 카드의 그래픽 드라이버가 재시작됨 (0x%08X)", li.code); break;
+    case 5: snprintf(why, sizeof why, "연결에 필요한 것을 다시 만들지 못함"); break;
+    default: break;
+    }
     if (mgpu::hostlink::owns_picture())
+    {
         ImGui::TextDisabled("출력 프로그램이 화면을 표시하고 있습니다. 설정은 그쪽 패널(Home)에 있습니다.");
+        if (li.restarts > 0 && why[0] != 0)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "출력 프로그램을 %d번 다시 시작했습니다. 마지막 이유: %s. "
+                               "그때의 기록은 mgpu_host\\mgpu_host_prev.log에 있습니다.", li.restarts, why);
+    }
     else if (mgpu::hostlink::on())
-        ImGui::TextDisabled("DLSS가 켜진 게임의 첫 프레임을 기다리는 중입니다. 그 뒤 Home 키로 출력 쪽 패널을 열 수 있습니다.");
+    {
+        if (li.retry_ms >= 0 && why[0] != 0)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s. %.0f초 뒤 다시 시작합니다 (%d / 5).", why, li.retry_ms / 1000.0 + 0.5, li.restarts);
+        else
+            ImGui::TextDisabled("DLSS가 켜진 게임의 첫 프레임을 기다리는 중입니다. 그 뒤 Home 키로 출력 쪽 패널을 열 수 있습니다.");
+    }
+    else if (li.final && why[0] != 0)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s.", why);
+        if (li.why == 4)
+            ImGui::TextWrapped("출력 카드가 감당하지 못했을 수 있습니다(과부하). 게임을 다시 실행해야 하며, 게임 프레임이나 배수를 낮춰 보세요.");
+        else
+            ImGui::TextWrapped("다시 시작하지 않습니다(%s). 게임을 다시 실행하세요.",
+                               li.why == 5 ? "연결을 다시 만들 수 없음" : li.restarts >= 5 ? "이미 5번 다시 시작함" : "시작하자마자 두 번 연속 멈춤");
+        ImGui::TextDisabled("기록: mgpu_host\\mgpu_host_prev.log, 게임 폴더의 ReShade.log");
+    }
     else
         ImGui::TextDisabled("출력 프로그램이 실행되고 있지 않습니다. 아직 시작 전이거나(게임의 첫 프레임과 함께 시작됩니다) 멈춘 상태입니다. "
                             "mgpu_host\\mgpu_host.log를 확인하세요. (mgpu.ini의 HostLink=0은 연결 기능을 완전히 끕니다.)");

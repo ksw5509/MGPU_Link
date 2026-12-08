@@ -303,6 +303,72 @@ void turn_off(const char *why)
     free_all();
 }
 
+// THE OUTPUT PROGRAM, STARTED AGAIN (2026-12-08). A report from a PC with two RTX 5090 at 7680x2160, 200 fps: after a
+// new map had loaded the output program was gone, and frame generation with it until the game was started again -
+// turn_off above is for the whole arm, whatever ended the program. Now, when the program exits, reports a failure or
+// hangs (handoff): its log is kept (mgpu_host_prev.log - the next start writes mgpu_host.log anew), the link's objects
+// are freed, and 3 s later the next frame brings the link up again under new names, as an arm does. Meanwhile the
+// bridge thread shows the frames, as it does before the first start. Not started again: when the output card's device
+// in THIS process is gone too (a driver reset took every device on that card; the reason is said, and the game has to
+// be started again), after 5 starts in a run, or when two starts in a row each ended within 20 s (it would only go
+// round). The game side's tab says which of these it was (lost()).
+constexpr int kRestartMax = 5;
+std::atomic<int> g_lost_why{0};
+std::atomic<unsigned> g_lost_code{0u};
+std::atomic<int> g_restarts{0};
+std::atomic<int> g_lost_final{0};
+std::atomic<long long> g_retry_at{0};   // the counter's value from which record() brings the link up again; 0 = nothing pending
+long long g_up_qpc = 0;                 // when the program was last started (the bridge thread)
+int g_quick = 0;                        // starts in a row that ended within 20 s
+
+void host_lost(int why, unsigned code, const char *text)
+{
+    const long long now = qpc();
+    const HRESULT gone = g_dev != nullptr ? g_dev->GetDeviceRemovedReason() : S_OK;
+    const bool quick = g_up_qpc != 0 && g_qpf > 0 && now - g_up_qpc < 20ll * g_qpf;
+    g_quick = quick ? g_quick + 1 : 0;
+    const int done = g_restarts.load(std::memory_order_relaxed);
+    {   // its log, before the next start writes over it
+        wchar_t dir[MAX_PATH], a[MAX_PATH], b[MAX_PATH];
+        if (module_dir(dir, MAX_PATH))
+        {
+            _snwprintf_s(a, MAX_PATH, _TRUNCATE, L"%lsmgpu_host\\mgpu_host.log", dir);
+            _snwprintf_s(b, MAX_PATH, _TRUNCATE, L"%lsmgpu_host\\mgpu_host_prev.log", dir);
+            (void)CopyFileW(a, b, FALSE);
+        }
+    }
+    if (gone != S_OK)
+    {
+        g_lost_why.store(4, std::memory_order_relaxed); g_lost_code.store((unsigned)gone, std::memory_order_relaxed);
+        g_lost_final.store(1, std::memory_order_relaxed);
+        char w[420];
+        snprintf(w, sizeof w, "%s And the output card's device in the game's process is gone as well (reason 0x%08lX: the driver was "
+                 "reset - too much asked of the card or of the link between the cards is one cause). Nothing on that card can be "
+                 "started again from here: the game has to be started again. The program's log is kept as mgpu_host\\mgpu_host_prev.log.",
+                 text, (unsigned long)gone);
+        turn_off(w);
+        return;
+    }
+    g_lost_why.store(why, std::memory_order_relaxed); g_lost_code.store(code, std::memory_order_relaxed);
+    if (done >= kRestartMax || g_quick >= 2 || g_qpf <= 0)
+    {
+        g_lost_final.store(1, std::memory_order_relaxed);
+        char w[420];
+        snprintf(w, sizeof w, "%s It is NOT started again: %s. The program's log is kept as mgpu_host\\mgpu_host_prev.log.", text,
+                 done >= kRestartMax ? "it was started again 5 times in this run already"
+                                     : "two starts in a row each ended within 20 s");
+        turn_off(w);
+        return;
+    }
+    complain("the output program is gone: %s It is started again in 3 s (start %d of %d again in this run); until then the bridge "
+             "thread presents the frames itself. Its log up to here is kept as mgpu_host\\mgpu_host_prev.log.", text, done + 1, kRestartMax);
+    if (g_hdr) { g_hdr->quit = 1u; if (g_ev) SetEvent(g_ev); }
+    free_all();
+    ++g_gen; g_held = 0; g_pending = false;   // new names, as an arm has them
+    g_restarts.store(done + 1, std::memory_order_relaxed);
+    g_retry_at.store(now + 3ll * g_qpf, std::memory_order_relaxed);
+}
+
 bool same_shape(const D3D12_RESOURCE_DESC &a, const D3D12_RESOURCE_DESC &b)
 {
     return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format;
@@ -404,6 +470,7 @@ bool bring_up(ID3D12CommandQueue *nq, ID3D12Resource *nr_final, ID3D12Resource *
     CloseHandle(pi.hThread);
     g_proc = pi.hProcess;
     g_up = true; g_first = true; g_n = 0; g_host_seen = 0;
+    g_up_qpc = qpc();
     say("UP (arm %u): %ux%u format %u colour space %d | depth %s %ux%u format %u (%s) | vectors %s %ux%u format %u (the game's extent %ux%u) | "
         "%u shared sets, texture flags choice %d | output program started, pid %lu. Until it reports ready the bridge thread "
         "keeps presenting; after that every frame with a neural result goes to it.",
@@ -429,6 +496,9 @@ bool arm(ID3D12Device *ndev, unsigned w, unsigned h, unsigned mvec_w, unsigned m
     }
     g_dev = ndev; g_w = w; g_h = h; g_mw = mvec_w; g_mh = mvec_h; g_inv = depth_inverted;
     ++g_gen; g_held = 0; g_pending = false; g_n = 0; g_shown_by_bridge = 0; g_mismatch = 0;
+    // THE OUTPUT PROGRAM, STARTED AGAIN: an arm starts with nothing pending; what was counted in this run stays counted
+    g_retry_at.store(0, std::memory_order_relaxed); g_quick = 0; g_up_qpc = 0;
+    g_lost_final.store(0, std::memory_order_relaxed);
     g_lock_fps100.store((int)(fps * 100.0 + 0.5), std::memory_order_relaxed);
     lock_apply("at the arm");
     g_on.store(true, std::memory_order_release);
@@ -439,6 +509,22 @@ bool arm(ID3D12Device *ndev, unsigned w, unsigned h, unsigned mvec_w, unsigned m
 }
 
 bool on() { return g_on.load(std::memory_order_acquire); }
+
+lost_info lost()
+{
+    lost_info i{};
+    i.why = g_lost_why.load(std::memory_order_relaxed); i.code = g_lost_code.load(std::memory_order_relaxed);
+    i.restarts = g_restarts.load(std::memory_order_relaxed);
+    i.final = g_lost_final.load(std::memory_order_relaxed) != 0;
+    i.retry_ms = -1;
+    const long long at = g_retry_at.load(std::memory_order_relaxed);
+    if (at != 0 && g_qpf > 0)
+    {
+        const long long left = at - qpc();
+        i.retry_ms = left > 0 ? (int)(left * 1000ll / g_qpf) : 0;
+    }
+    return i;
+}
 
 bool own_dlss5()
 {
@@ -649,7 +735,24 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12CommandQueue *nq, ID3D12Resourc
             ID3D12Resource *mvec, ID3D12Resource *depth, float mv_el, unsigned long long f)
 {
     if (!on() || cl == nullptr || nr_final == nullptr) return;
-    if (!g_up && !bring_up(nq, nr_final, mvec, depth)) return;
+    if (!g_up)
+    {   // THE OUTPUT PROGRAM, STARTED AGAIN: not before its 3 s are over
+        const long long at = g_retry_at.load(std::memory_order_relaxed);
+        if (at != 0)
+        {
+            if (qpc() < at) return;
+            g_retry_at.store(0, std::memory_order_relaxed);
+            say("the output program is started again now (start %d of %d again in this run).", g_restarts.load(std::memory_order_relaxed), kRestartMax);
+        }
+        if (!bring_up(nq, nr_final, mvec, depth))
+        {
+            if (!on() && g_restarts.load(std::memory_order_relaxed) != 0 && g_lost_final.load(std::memory_order_relaxed) == 0)
+            {   // the link's own objects could not be made again
+                g_lost_why.store(5, std::memory_order_relaxed); g_lost_final.store(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
     if (g_hdr != nullptr)
     {   // THE HUD REGION IN TILES: the output program's word, kept for the game's thread (it does not touch the header)
         for (unsigned i = 0; i < HL_TILE_WORDS; ++i) g_tile_bits[i].store(g_hdr->hl_tile_bits[i], std::memory_order_relaxed);
@@ -922,14 +1025,15 @@ bool handoff()
         char w[220];
         snprintf(w, sizeof w, "the output program has exited (code %lu, state it last reported %u). Its own log is mgpu_host\\mgpu_host.log.",
                  (unsigned long)code, (unsigned)g_hdr->host_state);
-        turn_off(w);
+        host_lost(g_hdr->host_state == 9u ? 2 : 1, (unsigned)code, w);
         if (g_bridge_hidden) { g_bridge_hidden = false; mgpu::gpu1::dcomp_set_visible(true); }
         return false;
     }
     const unsigned st = g_hdr->host_state;
     if (st == 9u)
     {
-        turn_off("the output program reported a failure (see mgpu_host\\mgpu_host.log).");
+        if (g_proc) (void)WaitForSingleObject(g_proc, 300);   // it is on its way out: its log is whole once it has ended
+        host_lost(2, 0u, "the output program reported a failure (see mgpu_host\\mgpu_host.log).");
         if (g_bridge_hidden) { g_bridge_hidden = false; mgpu::gpu1::dcomp_set_visible(true); }
         return false;
     }
@@ -953,7 +1057,8 @@ bool handoff()
                      "presented %llu): it hangs. It was %s. Its own log is mgpu_host\\mgpu_host.log.",
                      MGPU_WD_SECONDS, st, pres_now, stopped ? "stopped" : "NOT stopped (the system refused)");
             g_wd_acc = 0; g_wd_prev = 0;
-            turn_off(w);
+            if (stopped && g_proc) (void)WaitForSingleObject(g_proc, 300);
+            host_lost(3, 0u, w);
             if (g_bridge_hidden) { g_bridge_hidden = false; mgpu::gpu1::dcomp_set_visible(true); }
             return false;
         }

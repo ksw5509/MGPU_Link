@@ -88,6 +88,14 @@ void record_hl(ID3D12GraphicsCommandList *cl, ID3D12Resource *xfer, unsigned lon
 //   record_hl_tiles: in place of record_hl for such a frame. h<k> is first made whole on this card - the frame itself
 //     (the HUD-less frame) or nothing (the UI layer) - then the pieces are laid over it.
 constexpr unsigned HL_TILE_PX = 128u, HL_TILE_WORDS = 64u;
+// THE OUTPUT PROGRAM, STARTED AGAIN (2026-12-08; host_link.cpp says what it is). For the game side's tab:
+//   why: 0 = it never stopped by itself in this run; 1 it exited (code = its exit code), 2 it reported a failure,
+//        3 it showed nothing for 30 s and was stopped, 4 the output card's device in the game is gone too (code = the
+//        reason, a driver reset: nothing here can be started again), 5 the link's own objects could not be made again
+//   restarts: times it was started again so far | retry_ms: until the next start, -1 = none pending
+//   final: it is not started again (too often, too soon after a start, or why 4/5)
+struct lost_info { int why; unsigned code; int restarts; int retry_ms; bool final; };
+lost_info lost();
 struct hl_rect { unsigned short x, y, w, h; unsigned off, pitch; };
 bool hl_tiles(unsigned *bits);
 void record_hl_tiles(ID3D12GraphicsCommandList *cl, ID3D12Resource *xfer, unsigned long long at,

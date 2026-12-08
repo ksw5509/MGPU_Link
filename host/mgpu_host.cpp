@@ -83,6 +83,7 @@ unsigned g_ngx_lines = 0;
 // stops being see-through for it); it never takes the focus. All of it lives on the main thread.
 bool g_panel = false;                          // the panel is open and this window takes the mouse
 int g_hotkey = 0;                              // the registered hotkey came (WM_HOTKEY): 1 Home
+bool g_test_front = false;                     // HostTestWindow (a test): this window may be clicked to the front now
 int g_front = 0;                               // who is in front, as the loop last saw it: 1 the game (see 'front' there)
 BYTE g_key_state[256] = {};                    // the keyboard as the raw input has it while the panel is open (see PanelKey)
 bool g_key_fed[256] = {};                      // keys handed to the panel as down, not yet as up
@@ -351,7 +352,7 @@ LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_INPUT) { PanelKey(reinterpret_cast<HRAWINPUT>(lp)); return DefWindowProcW(w, msg, wp, lp); }
     if (msg == WM_CLOSE || msg == WM_DESTROY) { g_quit = true; return 0; }
     if (msg == WM_HOTKEY && wp == static_cast<WPARAM>(kHotkeyId)) { g_hotkey = 1; return 0; }
-    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;   // a click never gives this window the focus, the open panel's neither
+    if (msg == WM_MOUSEACTIVATE && !g_test_front) return MA_NOACTIVATE;   // a click never gives this window the focus, the open panel's neither
     if (msg == WM_SETCURSOR && g_panel && LOWORD(lp) == HTCLIENT) { SetCursor(nullptr); return TRUE; }   // the panel draws its own pointer
     return DefWindowProcW(w, msg, wp, lp);
 }
@@ -384,6 +385,13 @@ extern bool g_hl_enable;
 extern int g_menu_hold;
 extern bool g_ui_auto;
 extern bool g_hl_tiles;
+extern bool g_sdrhdr_want;
+extern int g_sdrhdr_level, g_sdrhdr_peak, g_sdrhdr_state;
+void SdrHdrLevels(float *white, float *peak);
+extern volatile LONG g_sdrhdr_win_white;
+extern bool g_sdrhdr_tune_show;
+extern int g_sdrhdr_tune_lift, g_sdrhdr_tune_mid, g_sdrhdr_tune_sat, g_sdrhdr_tune_dark;
+extern unsigned g_sdrhdr_display_peak;
 extern unsigned g_tile_act, g_tile_total, g_tile_bytes, g_tile_state, g_tile_whole;
 extern bool g_ui_shadow;
 extern bool g_ptr_restore;
@@ -928,6 +936,13 @@ bool CamLoad()
     }
     g_ui_shadow = IniGet(L"HostUiShadow", 0) != 0;
     g_hl_tiles = IniGet(L"HostHudTiles", 0) != 0;
+    g_sdrhdr_want = IniGet(L"HostSdrHdr", 0) != 0;
+    g_sdrhdr_level = IniGet(L"HostSdrHdrLevel", 50);
+    if (g_sdrhdr_level < 0) g_sdrhdr_level = 0; if (g_sdrhdr_level > 100) g_sdrhdr_level = 100;
+    // HostSdrHdrPeak and HostSdrHdrWhite (the first build's two sliders) are NOT read any more: a file that still had
+    // HostSdrHdrPeak=100 from that build held the bright end under the picture's white, and the one slider did nothing
+    // (2026-12-08, the user's file). The bright end's limit is the display's own.
+    g_sdrhdr_peak = 0;
     g_ui_auto = IniGet(L"LinkUiAuto", 0) != 0;   // the add-on's own key (it writes it when the switch is moved)
     g_ptr_restore = IniGet(L"PtrRestore", 1) != 0;   // the add-on's own key as well
     g_menu_hold = IniGet(L"HostMenuFps", 180);
@@ -952,6 +967,8 @@ void CamSave(bool on)
     IniSet(L"HostMenuFps", g_menu_hold);
     IniSet(L"HostUiShadow", g_ui_shadow ? 1 : 0);
     IniSet(L"HostHudTiles", g_hl_tiles ? 1 : 0);
+    IniSet(L"HostSdrHdr", g_sdrhdr_want ? 1 : 0);
+    IniSet(L"HostSdrHdrLevel", g_sdrhdr_level);
 }
 
 // The game's vectors at the depth's size (nearest texel, values untouched), as a game's own frame generation gets
@@ -1040,13 +1057,216 @@ void SendSetting(unsigned key, int value)
     g_shadow_until[key] = GetTickCount64() + 500u;
 }
 int Shown(unsigned key, int live) { return GetTickCount64() < g_shadow_until[key] ? g_shadow[key] : live; }
+
+// ---- THE STATE, FOR THE PANEL (2026-12-08) ---------------------------------------------------------------------------
+// Asked for in a report: the game's rate and the rate on the display, the limit and the multiplier, and for each card
+// its load, temperature, power and memory in use; the processor's load. The two rates are counted by the loop. The
+// cards' figures come from NVIDIA's own library (nvml.dll, part of the driver; what nvidia-smi shows), read by a thread
+// of its own once a second and only while the panel is open - a call into it can take milliseconds, and the loop that
+// shows the frames must not wait on it. Which card is which: this program's card by its place on the PCI bus (the
+// adapter the add-on named, asked of Windows; the library says each card's bus); with two NVIDIA cards the other one
+// renders the game. Cards of another make are not listed. The processor's temperature is not among them: Windows has
+// no way to ask for it without a driver of one's own.
+struct CardStat { char name[64]; int role; int util, temp, watt; unsigned long long used, total; };   // role: 1 output, 2 render, 0 not known
+SRWLOCK g_stat_lock = SRWLOCK_INIT;
+CardStat g_card[4];
+int g_card_n = 0, g_cpu_pct = -1;
+volatile LONG g_stat_state = 0;          // 0 not started, 1 starting, 2 running, 3 no nvml.dll or none of its cards, 4 the thread could not be made
+volatile ULONGLONG g_stat_seen = 0;      // when the panel last drew the section (GetTickCount64)
+double g_stat_fps_game = 0.0, g_stat_fps_out = 0.0;
+
+DWORD WINAPI StatThread(void *)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    HMODULE nv = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (nv == nullptr)
+    {
+        wchar_t path[MAX_PATH] = {};
+        if (ExpandEnvironmentStringsW(L"%ProgramW6432%\\NVIDIA Corporation\\NVSMI\\nvml.dll", path, MAX_PATH) != 0) nv = LoadLibraryW(path);
+    }
+    typedef int (*f_init)();
+    typedef int (*f_count)(unsigned *);
+    typedef int (*f_handle)(unsigned, void **);
+    typedef int (*f_name)(void *, char *, unsigned);
+    typedef int (*f_two)(void *, unsigned *);
+    typedef int (*f_temp)(void *, int, unsigned *);
+    typedef int (*f_mem)(void *, unsigned long long *);
+    typedef int (*f_any)(void *, void *);
+    const auto get = [&](const char *n) { return nv != nullptr ? GetProcAddress(nv, n) : nullptr; };
+    const f_init init = reinterpret_cast<f_init>(get("nvmlInit_v2"));
+    const f_count count = reinterpret_cast<f_count>(get("nvmlDeviceGetCount_v2"));
+    const f_handle handle = reinterpret_cast<f_handle>(get("nvmlDeviceGetHandleByIndex_v2"));
+    const f_name name = reinterpret_cast<f_name>(get("nvmlDeviceGetName"));
+    const f_two util = reinterpret_cast<f_two>(get("nvmlDeviceGetUtilizationRates"));
+    const f_temp temp = reinterpret_cast<f_temp>(get("nvmlDeviceGetTemperature"));
+    const f_any tempv = reinterpret_cast<f_any>(get("nvmlDeviceGetTemperatureV"));
+    const f_two power = reinterpret_cast<f_two>(get("nvmlDeviceGetPowerUsage"));
+    const f_mem mem = reinterpret_cast<f_mem>(get("nvmlDeviceGetMemoryInfo"));
+    f_any pci = reinterpret_cast<f_any>(get("nvmlDeviceGetPciInfo_v3"));
+    if (pci == nullptr) pci = reinterpret_cast<f_any>(get("nvmlDeviceGetPciInfo_v2"));
+    if (pci == nullptr) pci = reinterpret_cast<f_any>(get("nvmlDeviceGetPciInfo"));
+    unsigned n = 0;
+    if (init == nullptr || count == nullptr || handle == nullptr || init() != 0 || count(&n) != 0 || n == 0u)
+    {
+        Log("the state for the panel: NVIDIA's library (nvml.dll) %s - the cards' load is not shown",
+            nv == nullptr ? "was not found" : "gave no card");
+        InterlockedExchange(&g_stat_state, 3);
+        return 0;
+    }
+    if (n > 4u) n = 4u;
+    // this program's card: the bus the adapter the add-on named sits on (Windows, by the adapter's id)
+    int own_bus = -1;
+    {
+        struct { LUID luid; UINT h; } ko = {};
+        struct { UINT h; UINT type; void *data; UINT size; } kq = {};
+        struct { UINT bus, device, function; } addr = {};
+        struct { UINT h; } kc = {};
+        typedef LONG (APIENTRY *f_kmt)(void *);
+        HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+        if (gdi == nullptr) gdi = LoadLibraryW(L"gdi32.dll");
+        const f_kmt k_open = gdi ? reinterpret_cast<f_kmt>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
+        const f_kmt k_query = gdi ? reinterpret_cast<f_kmt>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
+        const f_kmt k_close = gdi ? reinterpret_cast<f_kmt>(GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+        const mgpu_link_header *h = g_hdr;
+        if (k_open != nullptr && k_query != nullptr && k_close != nullptr && h != nullptr)
+        {
+            ko.luid.LowPart = h->adapter_luid_low; ko.luid.HighPart = static_cast<LONG>(h->adapter_luid_high);
+            if (k_open(&ko) == 0)
+            {
+                kq.h = ko.h; kq.type = 6u /* KMTQAITYPE_ADAPTERADDRESS */; kq.data = &addr; kq.size = sizeof addr;
+                if (k_query(&kq) == 0) own_bus = static_cast<int>(addr.bus);
+                kc.h = ko.h;
+                (void)k_close(&kc);
+            }
+        }
+    }
+    void *dev[4] = {};
+    CardStat card[4] = {};
+    int own = -1;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if (handle(i, &dev[i]) != 0) dev[i] = nullptr;
+        snprintf(card[i].name, sizeof card[i].name, "GPU %u", i);
+        if (dev[i] != nullptr && name != nullptr)
+        {
+            char nm[96] = {};
+            if (name(dev[i], nm, sizeof nm) == 0 && nm[0] != 0)
+            {
+                const char *sh = strncmp(nm, "NVIDIA ", 7) == 0 ? nm + 7 : nm;
+                if (strncmp(sh, "GeForce ", 8) == 0) sh += 8;
+                snprintf(card[i].name, sizeof card[i].name, "%s", sh);
+            }
+        }
+        if (dev[i] != nullptr && pci != nullptr && own_bus >= 0)
+        {
+            unsigned char info[160] = {};
+            unsigned bus = 0xFFFFFFFFu;
+            if (pci(dev[i], info) == 0) memcpy(&bus, info + 20, 4);   // the bus number stands there in every version of the record
+            if (bus == static_cast<unsigned>(own_bus)) own = static_cast<int>(i);
+        }
+    }
+    for (unsigned i = 0; i < n; ++i)
+        card[i].role = own < 0 ? 0 : (static_cast<int>(i) == own ? 1 : (n == 2u ? 2 : 0));
+    Log("the state for the panel: %u NVIDIA card(s) read through nvml.dll; this program's card is %s (bus %d)",
+        n, own >= 0 ? card[own].name : "not told apart", own_bus);
+    InterlockedExchange(&g_stat_state, 2);
+    FILETIME i0 = {}, k0 = {}, u0 = {};
+    GetSystemTimes(&i0, &k0, &u0);
+    const auto q = [](const FILETIME &f) { return (static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    for (;;)
+    {
+        if (GetTickCount64() - g_stat_seen > 3000u) { Sleep(300); GetSystemTimes(&i0, &k0, &u0); continue; }   // the panel is closed
+        Sleep(1000);
+        for (unsigned i = 0; i < n; ++i)
+        {
+            card[i].util = -1; card[i].temp = -1; card[i].watt = -1; card[i].used = 0; card[i].total = 0;
+            if (dev[i] == nullptr) continue;
+            unsigned two[2] = {};
+            if (util != nullptr && util(dev[i], two) == 0) card[i].util = static_cast<int>(two[0]);
+            unsigned t = 0;
+            if (temp != nullptr && temp(dev[i], 0, &t) == 0) card[i].temp = static_cast<int>(t);
+            else if (tempv != nullptr)
+            {
+                struct { unsigned version; int sensor; int temperature; } tv = { static_cast<unsigned>(12u | (1u << 24)), 0, 0 };
+                if (tempv(dev[i], &tv) == 0) card[i].temp = tv.temperature;
+            }
+            unsigned mw[2] = {};
+            if (power != nullptr && power(dev[i], mw) == 0) card[i].watt = static_cast<int>((mw[0] + 500u) / 1000u);
+            unsigned long long m[6] = {};
+            if (mem != nullptr && mem(dev[i], m) == 0) { card[i].total = m[0]; card[i].used = m[2]; }
+        }
+        FILETIME i1 = {}, k1 = {}, u1 = {};
+        int cpu = -1;
+        if (GetSystemTimes(&i1, &k1, &u1))
+        {
+            const unsigned long long idle = q(i1) - q(i0), all = (q(k1) - q(k0)) + (q(u1) - q(u0));   // kernel time holds the idle time
+            if (all != 0ull && idle <= all) cpu = static_cast<int>(100.0 - 100.0 * static_cast<double>(idle) / static_cast<double>(all) + 0.5);
+            i0 = i1; k0 = k1; u0 = u1;
+        }
+        AcquireSRWLockExclusive(&g_stat_lock);
+        memcpy(g_card, card, sizeof g_card);
+        g_card_n = static_cast<int>(n);
+        g_cpu_pct = cpu;
+        ReleaseSRWLockExclusive(&g_stat_lock);
+    }
+}
+
+void DrawState(mgpu_link_header *h)
+{
+    ImGui::SeparatorText("상태");
+    g_stat_seen = GetTickCount64();
+    if (InterlockedCompareExchange(&g_stat_state, 1, 0) == 0)
+    {
+        const HANDLE t = CreateThread(nullptr, 0, StatThread, nullptr, 0, nullptr);
+        if (t != nullptr) CloseHandle(t); else InterlockedExchange(&g_stat_state, 4);
+    }
+    if (g_stat_fps_game > 0.5)
+        ImGui::Text("게임(베이스) %.1f fps  ->  화면 %.0f fps  (x%.2f)", g_stat_fps_game, g_stat_fps_out, g_stat_fps_out / g_stat_fps_game);
+    else ImGui::TextDisabled("게임(베이스) - fps  ->  화면 - fps");
+    {
+        const unsigned now = h->lock_now_fps100;
+        char lim[64];
+        if (h->lock_mode == 0u || now == 0u || now >= 48000u) snprintf(lim, sizeof lim, "제한 없음");
+        else snprintf(lim, sizeof lim, "%s %.2f fps", h->lock_mode == 2u ? "자동" : "고정", now / 100.0);
+        if (g_tab_mult != 0u) ImGui::Text("게임 프레임 제한: %s  |  배수 x%u  |  디스플레이 %u Hz", lim, g_tab_mult, g_tab_refresh);
+        else ImGui::Text("게임 프레임 제한: %s  |  디스플레이 %u Hz", lim, g_tab_refresh);
+    }
+    CardStat card[4];
+    int n = 0, cpu = -1;
+    AcquireSRWLockShared(&g_stat_lock);
+    memcpy(card, g_card, sizeof card);
+    n = g_card_n; cpu = g_cpu_pct;
+    ReleaseSRWLockShared(&g_stat_lock);
+    const LONG st = g_stat_state;
+    if (st == 3) ImGui::TextDisabled("그래픽 카드 상태를 읽을 수 없습니다 (NVIDIA 드라이버의 nvml.dll이 없거나 NVIDIA 카드가 없음).");
+    else if (st == 4) ImGui::TextDisabled("그래픽 카드 상태를 읽을 수 없습니다.");
+    else if (n == 0) ImGui::TextDisabled("그래픽 카드 상태를 읽는 중...");
+    for (int pass = 0; pass < 3; ++pass)   // the render card first, then this program's, then any other
+        for (int i = 0; i < n; ++i)
+        {
+            const CardStat &c = card[i];
+            if (c.role != (pass == 0 ? 2 : pass == 1 ? 1 : 0)) continue;
+            char u[16] = "-", t[16] = "-", w[16] = "-", v[40] = "-";
+            if (c.util >= 0) snprintf(u, sizeof u, "%d%%", c.util);
+            if (c.temp >= 0) snprintf(t, sizeof t, "%d°C", c.temp);
+            if (c.watt >= 0) snprintf(w, sizeof w, "%d W", c.watt);
+            if (c.total != 0ull) snprintf(v, sizeof v, "%.1f / %.1f GB", c.used / 1073741824.0, c.total / 1073741824.0);
+            ImGui::Text("%s (%s): 사용률 %s  |  온도 %s  |  전력 %s  |  VRAM %s",
+                        c.role == 2 ? "렌더 카드" : c.role == 1 ? "출력 카드" : "그래픽 카드", c.name, u, t, w, v);
+        }
+    if (cpu >= 0) ImGui::Text("CPU 사용률 %d%%", cpu);
+    ImGui::TextDisabled("이 패널이 열려 있는 동안 1초마다 갱신됩니다. 카드 값은 NVIDIA 드라이버에서 읽습니다. CPU 온도는 표시하지 못합니다.");
+}
 void DrawLinkTab(reshade::api::effect_runtime *)
 {
     mgpu_link_header *h = g_hdr;
     if (h == nullptr) { ImGui::TextUnformatted("아직 게임과 연결되지 않았습니다."); return; }
     ImGui::TextDisabled("Home 키로 이 패널을 열고 닫습니다. 프레임 생성과 DLSS 5 애드온은 옆 탭에 있습니다.");
 
+    DrawState(h);
+
     ImGui::SeparatorText("게임 프레임 제한");
+    ImGui::TextDisabled("게임이 그리는 프레임(베이스 프레임)을 렌더 카드 쪽에서 묶습니다. 프레임 생성으로 늘어난 프레임은 여기에 배수를 곱한 값입니다.");
     {
         const int mode = Shown(MGPU_LINK_SET_LOCK_MODE, static_cast<int>(h->lock_mode));
         if (ImGui::RadioButton("자동 (주사율 ÷ 프레임 생성 배수)", mode == 2)) SendSetting(MGPU_LINK_SET_LOCK_MODE, 2);
@@ -1113,6 +1333,42 @@ void DrawLinkTab(reshade::api::effect_runtime *)
         ImGui::TextDisabled("VRR에서는 주사율 아래의 프레임에 영향이 없습니다. 바로 적용됩니다.");
     }
 
+    ImGui::SeparatorText("SDR 게임을 HDR로 출력");
+    {   // SDR GAME, HDR OUT (2026-12-08)
+        bool sh = g_sdrhdr_want;
+        if (ImGui::Checkbox("SDR 게임을 HDR로 출력 (다음 실행부터 적용)", &sh)) { g_sdrhdr_want = sh; CamSave(g_cam_enable); }
+        if (g_sdrhdr_state == 1) ImGui::TextDisabled("사용 중. Windows의 자동 HDR은 꺼 두세요(켜 두면 지연 시간이 표시되지 않습니다).");
+        else if (g_sdrhdr_state == 2) ImGui::TextDisabled("이 게임은 이미 HDR로 나오는 게임이라 해당되지 않습니다.");
+        else if (g_sdrhdr_state == 3) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "디스플레이가 HDR 상태가 아닙니다. Windows에서 HDR을 켠 뒤 게임을 다시 실행하세요.");
+        else if (g_sdrhdr_state == 4) ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "준비하지 못했습니다. mgpu_host.log를 확인하세요.");
+        else if (g_sdrhdr_want) ImGui::TextDisabled("다음 실행부터 적용됩니다.");
+        else ImGui::TextDisabled("HDR이 아닌 게임의 화면을 출력 카드에서 HDR 신호로 바꿔 내보냅니다. 밝은 부분만 더 밝게 올립니다.");
+        if (g_sdrhdr_want || g_sdrhdr_state == 1)
+        {
+            int lv = g_sdrhdr_level;
+            ImGui::SliderInt("HDR 강도", &lv, 0, 100);
+            if (lv != g_sdrhdr_level) g_sdrhdr_level = lv;
+            if (ImGui::IsItemDeactivatedAfterEdit()) CamSave(g_cam_enable);
+            float lw = 0.0f, lp = 0.0f;
+            SdrHdrLevels(&lw, &lp);
+            ImGui::TextDisabled("0이면 SDR과 같은 화면이고, 올릴수록 밝은 부분은 더 밝게, 그림자는 더 어둡게, 색은 조금 진하게 됩니다. 바로 적용됩니다.");
+            ImGui::TextDisabled("화면 전체 밝기는 Windows 설정(디스플레이 > HDR)의 'SDR 콘텐츠 밝기'를 따라갑니다.");
+            ImGui::TextDisabled("지금: 화면 밝기 %d nits%s, 가장 밝은 부분 %d nits (디스플레이 표시값 %u nits)",
+                                static_cast<int>(lw + 0.5f), g_sdrhdr_win_white > 0 ? "" : " (Windows 값을 읽지 못해 기본값)",
+                                static_cast<int>(lp + 0.5f), g_sdrhdr_display_peak);
+            ImGui::TextDisabled("켜져 있는 동안 HUD 잔상 줄이기는 쓰이지 않습니다.");
+            if (g_sdrhdr_tune_show)
+            {   // a test (HostTestWindow): the three amounts the one slider stands for, to be matched by eye and then fixed in the code
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "[시험용] Game Bar와 맞추기 - 저장되지 않습니다. 맞는 값 네 개를 알려 주세요.");
+                ImGui::SliderInt("전체 밝기 올림 (%)", &g_sdrhdr_tune_lift, 0, 50);
+                ImGui::SliderInt("중간 밝기 올림", &g_sdrhdr_tune_mid, 0, 100);
+                ImGui::SliderInt("색 진하기 (%)", &g_sdrhdr_tune_sat, 80, 150);
+                ImGui::SliderInt("어두운 부분 누름 (%)", &g_sdrhdr_tune_dark, 0, 60);
+                ImGui::TextDisabled("셋 다 HDR 강도에 비례합니다(강도 0이면 효과 없음). HDR 강도를 Game Bar 슬라이더와 같은 위치에 두고 맞추세요.");
+            }
+        }
+    }
+
     ImGui::SeparatorText("프레임 생성 입력");
     {
         bool cam = g_cam_enable;
@@ -1154,7 +1410,7 @@ void DrawLinkTab(reshade::api::effect_runtime *)
                 ImGui::TextDisabled("사용 중. HUD가 있는 칸 %u / %u, 최근 프레임 %.1f MB (통째로는 %.1f MB)", g_tile_act, g_tile_total,
                                     g_tile_bytes / 1048576.0, g_tile_whole / 1048576.0);
             else ImGui::TextDisabled("기다리는 중: HUD 위치를 아직 재지 못했습니다 (HUD 화면이 오고 프레임 생성이 켜져 있어야 합니다).");
-            ImGui::TextDisabled("새로 나타난 HUD는 0.3초쯤 뒤부터 HUD로 처리됩니다. HUD가 깜빡이거나 잔상이 늘면 끄세요.");
+            ImGui::TextDisabled("새로 나타난 HUD는 최대 16프레임 뒤(게임 40fps면 약 0.4초)부터 HUD로 처리됩니다. HUD가 깜빡이거나 잔상이 늘면 끄세요.");
         }
         {   // THE UI LAYER, FOUND BY ITSELF (2026-12-06): experimental
             bool ua = g_ui_auto;
@@ -1300,6 +1556,85 @@ bool g_ui_auto = false;          // the panel's switch (LinkUiAuto, the add-on's
 // switched on: experimental), and for the panel: tiles that hold HUD / all tiles, the bytes the add-on's newest frame
 // carried, and 0 off, 1 waiting for a measurement, 2 followed by the add-on, 3 this frame size has too many tiles.
 bool g_hl_tiles = false;
+// SDR GAME, HDR OUT (2026-12-08): the panel's switch (HostSdrHdr, from the next start), its one slider (at once:
+// HostSdrHdrLevel 0..100, as Game Bar's intensity; the bright end's limit is what the display says its peak is,
+// 1000 at most, 600 if it says none), the state for
+// the panel (0 off, 1 in use, 2 the game's picture is HDR already, 3 the display is not in HDR, 4 it could not be set
+// up) and the display's own peak in nits.
+bool g_sdrhdr_want = false;
+int g_sdrhdr_level = 50, g_sdrhdr_peak = 0, g_sdrhdr_state = 0;
+unsigned g_sdrhdr_display_peak = 0;
+// The picture's white is NOT the slider's (2026-12-08, the user: the whole picture went brighter and darker with it,
+// which is not what an HDR strength does): it is what Windows shows SDR at on this display in HDR (Settings, "SDR
+// content brightness"), read once at the start and then every two seconds by a thread of its own, 200 nits if it
+// cannot be read. The slider is only the bright end: from that same white (0: no raise, the SDR picture as it is)
+// to the display's limit (100).
+wchar_t g_sdrhdr_gdi[32] = {};            // the display's GDI name (\\.\DISPLAY1), from DXGI
+volatile LONG g_sdrhdr_win_white = 0;     // nits, 0 = not read
+int ReadSdrWhite()
+{
+    struct white_info { DISPLAYCONFIG_DEVICE_INFO_HEADER header; ULONG level; };   // DISPLAYCONFIG_SDR_WHITE_LEVEL (type 11)
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || np == 0u) return 0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm != 0u ? nm : 1u);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return 0;
+    for (UINT32 i = 0; i < np; ++i)
+    {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS) continue;
+        if (g_sdrhdr_gdi[0] != 0 && lstrcmpiW(src.viewGdiDeviceName, g_sdrhdr_gdi) != 0) continue;
+        white_info w = {};
+        w.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(11);
+        w.header.size = sizeof(w);
+        w.header.adapterId = paths[i].targetInfo.adapterId;
+        w.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&w.header) != ERROR_SUCCESS) continue;
+        const unsigned long long nits = static_cast<unsigned long long>(w.level) * 80ull / 1000ull;
+        return nits >= 40ull && nits <= 1000ull ? static_cast<int>(nits) : 0;
+    }
+    return 0;
+}
+DWORD WINAPI SdrWhiteThread(void *)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;)
+    {
+        Sleep(2000);
+        const int n = ReadSdrWhite();
+        if (n > 0) InterlockedExchange(&g_sdrhdr_win_white, n);
+    }
+}
+// What the one slider stands for besides the bright end (2026-12-08, the user: Game Bar's slider made the whole picture
+// a little brighter too): the whole picture raised by `lift` per cent at 100, how far down the raise reaches (`mid`
+// 0..100 -> the curve's power 3.0..0.5; 60 = 1.5) and the colours' strength at 100 (`sat` per cent). With
+// HostTestWindow set the panel shows the three as sliders, to be matched by eye against Game Bar; not kept in the file.
+bool g_sdrhdr_tune_show = false;
+int g_sdrhdr_tune_dark = 25;   // the dark part (under a level of 0.18, the middle grey) pressed down by up to this many per cent at 100: the user, "a rock's shadow may well go darker"
+int g_sdrhdr_tune_lift = 10, g_sdrhdr_tune_mid = 60, g_sdrhdr_tune_sat = 115;   // 115: a guess (the user: Game Bar's slider moved the colours too), to be replaced by what is matched by eye
+void SdrHdrTune(float *expo, float *sat, float *dark)
+{
+    const float t = static_cast<float>(g_sdrhdr_level < 0 ? 0 : (g_sdrhdr_level > 100 ? 100 : g_sdrhdr_level)) * 0.01f;
+    const int m = g_sdrhdr_tune_mid < 0 ? 0 : (g_sdrhdr_tune_mid > 100 ? 100 : g_sdrhdr_tune_mid);
+    *expo = 3.0f - 2.5f * static_cast<float>(m) * 0.01f;
+    *sat = 1.0f + (static_cast<float>(g_sdrhdr_tune_sat) * 0.01f - 1.0f) * t;
+    const int d = g_sdrhdr_tune_dark < 0 ? 0 : (g_sdrhdr_tune_dark > 60 ? 60 : g_sdrhdr_tune_dark);
+    *dark = static_cast<float>(d) * 0.01f * t;
+}
+void SdrHdrLevels(float *white, float *peak)
+{
+    const float limit = static_cast<float>(g_sdrhdr_peak != 0 ? g_sdrhdr_peak
+        : (g_sdrhdr_display_peak >= 300u ? static_cast<int>(g_sdrhdr_display_peak > 1000u ? 1000u : g_sdrhdr_display_peak) : 600));
+    const float t = static_cast<float>(g_sdrhdr_level < 0 ? 0 : (g_sdrhdr_level > 100 ? 100 : g_sdrhdr_level)) * 0.01f;
+    const LONG win = g_sdrhdr_win_white;
+    const float w = (win > 0 ? static_cast<float>(win) : 200.0f) * (1.0f + static_cast<float>(g_sdrhdr_tune_lift) * 0.01f * t);
+    *white = w;
+    *peak = limit > w ? w + (limit - w) * t : w;
+}
 unsigned g_tile_act = 0, g_tile_total = 0, g_tile_bytes = 0, g_tile_state = 0, g_tile_whole = 0;
 static_assert(MGPU_LINK_TILE_PX == 128u, "the HUD-less shader takes a tile as 128 pixels (>> 7)");
 bool g_ptr_restore = true;       // the panel's switch (PtrRestore, the add-on's key): a pointer that jumps to the top left corner is put back
@@ -2127,6 +2462,151 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+// ---- SDR GAME, HDR OUT (2026-12-08) ---------------------------------------------------------------------------------
+// Asked for after a day of trying to have Windows' Auto HDR on this program's picture of an SDR game (Wuthering
+// Waves): Windows puts it on the game's own chain - the one nobody sees while this program shows the frames, and with
+// it there the driver gives no latency report for the game - and on this program's chain under no setting tried (no
+// colour space stated, an ordinary window, the per-program switch, D3DBehaviors=BufferUpgradeOverride=1 with and
+// without the 10-bit word, without frame generation, without any other add-on). So the same kind of step is done
+// here, on the output card: the finished SDR frame is read as gamma 2.2 light, its bright part is raised, and it is
+// written as an HDR10 signal into a texture of its own, which goes to the back buffer in the frame's place. The chain
+// is HDR10 then (and R10G10B10A2 whatever the game's format), frame generation works on it as with an HDR game.
+//   white: what the frame's white would be without the raise, in nits. Up to a third of white (in light) nothing is
+//   changed but the scale: shadows and mid tones stay as they are.
+//   peak:  what the frame's white becomes. Between the third and white the light is multiplied by a factor that
+//   grows with the square of the way there, from 1 to peak / white. peak = white: an SDR picture in an HDR signal.
+//   The level a pixel is judged by is its luminance, pulled a third of the way to its largest channel - a saturated
+//   light (a red lamp) is raised too, less than a white one - and the three channels get the same factor: the hue stays.
+// Not done here, and off while this is on: the HUD-less frame and the UI layer for frame generation - they come as
+// SDR pictures and would have to be changed the same way first.
+const char kSdrHdr[] = R"(
+Texture2D<float4> gSrc : register(t0);
+RWTexture2D<float4> gDst : register(u0);
+cbuffer params : register(b0) { uint w; uint h; float white; float peak; float expo; float sat; float dark; float pad1; };
+float3 pq(float3 nits)
+{
+    float3 y = pow(saturate(nits / 10000.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= w || id.y >= h) return;
+    float3 c = saturate(gSrc[id.xy].rgb);
+    float3 lin = pow(c, 2.2);
+    float lum = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    lin = max(lerp(float3(lum, lum, lum), lin, sat), 0.0);
+    float top = max(lin.r, max(lin.g, lin.b));
+    float level = lerp(lum, top, 0.33);
+    // 2026-12-08: the raise starts at black and grows smoothly (level^expo, 1.5 as built) - a little in the middle, next to nothing
+    // in the dark, all of it at white. Before, nothing under a level of 0.33 moved at all, and the user saw Game Bar's
+    // slider move the dark and middle parts a little too.
+    float gain = 1.0 + (max(peak, white) / white - 1.0) * pow(saturate(level), expo);
+    float shade = saturate(1.0 - level / 0.18);   // 1 at black, 0 from the middle grey up
+    gain *= 1.0 - dark * shade * shade;
+    float3 nits = lin * white * gain;
+    float3 wide = float3(dot(nits, float3(0.6274, 0.3293, 0.0433)),
+                         dot(nits, float3(0.0691, 0.9195, 0.0114)),
+                         dot(nits, float3(0.0164, 0.0880, 0.8956)));
+    gDst[id.xy] = float4(pq(max(wide, 0.0)), 1.0);
+}
+)";
+
+struct SdrHdr
+{
+    bool on = false;   // the chain is HDR10 and every frame goes through run()
+    Ptr<ID3D12Resource> out;                 // the frame as an HDR10 signal (R10G10B10A2)
+    Ptr<ID3D12DescriptorHeap> heap;          // 0..3 the shared frames, 4 the relay's finished frame, 5 out
+    Ptr<ID3D12RootSignature> signature;
+    Ptr<ID3D12PipelineState> pso;
+    UINT step = 0, w = 0, h = 0;
+    const D3D12_RESOURCE_STATES kRest = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;   // between frames: read by the copy and by the on-screen display
+
+    // Before the swap chain is made: the shader and its pipeline. False = nothing of this is used, the chain is as always.
+    bool prepare(ID3D12Device *device)
+    {
+        D3D12_DESCRIPTOR_RANGE r[2] = {};
+        r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[0].NumDescriptors = 1; r[0].BaseShaderRegister = 0;
+        r[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r[1].NumDescriptors = 1; r[1].BaseShaderRegister = 0;
+        D3D12_ROOT_PARAMETER root[3] = {};
+        for (int i = 0; i < 2; ++i)
+        {
+            root[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            root[i].DescriptorTable.NumDescriptorRanges = 1;
+            root[i].DescriptorTable.pDescriptorRanges = &r[i];
+        }
+        root[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        root[2].Constants.Num32BitValues = 8;
+        D3D12_ROOT_SIGNATURE_DESC rd = {};
+        rd.NumParameters = 3; rd.pParameters = root;
+        Ptr<ID3DBlob> blob, errors;
+        if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()))) return false;
+        if (FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(signature.put())))) return false;
+        Ptr<ID3DBlob> code, cerr;
+        if (FAILED(D3DCompile(kSdrHdr, sizeof(kSdrHdr) - 1, "sdrhdr", nullptr, nullptr, "main", "cs_5_0", 0, 0, code.put(), cerr.put())))
+        {
+            if (cerr.get() != nullptr) Log("SDR game, HDR out: its shader did not compile: %.400s", static_cast<const char *>(cerr->GetBufferPointer()));
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = signature.get();
+        pd.CS.pShaderBytecode = code->GetBufferPointer(); pd.CS.BytecodeLength = code->GetBufferSize();
+        return SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(pso.put())));
+    }
+    // With the shared frames open: the texture and the views. `fin`: the relay's finished frame, null = no relay.
+    bool attach(ID3D12Device *device, DXGI_FORMAT frame_format, UINT fw, UINT fh, UINT ring, ID3D12Resource *const *frames, ID3D12Resource *fin)
+    {
+        w = fw; h = fh;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = fw; td.Height = fh; td.DepthOrArraySize = 1; td.MipLevels = 1; td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, kRest, nullptr, IID_PPV_ARGS(out.put())))) return false;
+        out->SetName(L"mgpu_host: the SDR frame as an HDR10 signal");
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 6; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(heap.put())))) return false;
+        step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto at = [&](UINT i) { D3D12_CPU_DESCRIPTOR_HANDLE c = heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += static_cast<SIZE_T>(i) * step; return c; };
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = frame_format; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+        for (UINT k = 0; k < 4u; ++k) device->CreateShaderResourceView(frames[k < ring ? k : 0u], &sd, at(k));
+        device->CreateShaderResourceView(fin, &sd, at(4));   // null: a view of nothing
+        device->CreateUnorderedAccessView(out.get(), nullptr, nullptr, at(5));
+        return true;
+    }
+    // `out` from the shared frame k (0..3) or from the relay's finished frame (4); both are readable by a shader now.
+    void run(ID3D12GraphicsCommandList *list, UINT src, float white_nits, float peak_nits, float expo, float sat, float dark)
+    {
+        const D3D12_RESOURCE_BARRIER a = Transition(out.get(), kRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        ID3D12DescriptorHeap *heaps[] = { heap.get() };
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(signature.get());
+        list->SetPipelineState(pso.get());
+        const D3D12_GPU_DESCRIPTOR_HANDLE start = heap->GetGPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE s = start, u = start;
+        s.ptr += static_cast<UINT64>(src) * step;
+        u.ptr += static_cast<UINT64>(5u) * step;
+        list->SetComputeRootDescriptorTable(0, s);
+        list->SetComputeRootDescriptorTable(1, u);
+        UINT constants[8] = { w, h, 0u, 0u, 0u, 0u, 0u, 0u };
+        memcpy(&constants[2], &white_nits, sizeof white_nits);
+        memcpy(&constants[3], &peak_nits, sizeof peak_nits);
+        memcpy(&constants[4], &expo, sizeof expo);
+        memcpy(&constants[5], &sat, sizeof sat);
+        memcpy(&constants[6], &dark, sizeof dark);
+        list->SetComputeRoot32BitConstants(2, 8, constants, 0);
+        list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        const D3D12_RESOURCE_BARRIER b = Transition(out.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRest);
+        list->ResourceBarrier(1, &b);
+    }
+};
+
 struct Osd
 {
     static const UINT W = 768, H = 160;
@@ -2458,6 +2938,8 @@ int main(int argc, char **argv)
     Check(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())), "factory");
     Ptr<IDXGIAdapter1> adapter;
     RECT screen = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    bool display_hdr = false;
+    float display_peak = 0.0f;
     for (UINT i = 0;; ++i)
     {
         Ptr<IDXGIAdapter1> a;
@@ -2469,7 +2951,14 @@ int main(int argc, char **argv)
         if (a->EnumOutputs(0, o.put()) != DXGI_ERROR_NOT_FOUND)
         {
             DXGI_OUTPUT_DESC od = {};
-            if (SUCCEEDED(o->GetDesc(&od))) screen = od.DesktopCoordinates;
+            if (SUCCEEDED(o->GetDesc(&od))) { screen = od.DesktopCoordinates; lstrcpynW(g_sdrhdr_gdi, od.DeviceName, 32); }
+            Ptr<IDXGIOutput6> o6;   // SDR GAME, HDR OUT: is the display in HDR, and what does it say its peak is
+            DXGI_OUTPUT_DESC1 od1 = {};
+            if (SUCCEEDED(o->QueryInterface(IID_PPV_ARGS(o6.put()))) && SUCCEEDED(o6->GetDesc1(&od1)))
+            {
+                display_hdr = od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                display_peak = od1.MaxLuminance;
+            }
         }
         Log("adapter: %ls, its first display at (%ld,%ld) %ldx%ld", d.Description, screen.left, screen.top,
             screen.right - screen.left, screen.bottom - screen.top);
@@ -2490,11 +2979,29 @@ int main(int argc, char **argv)
     wc.lpszClassName = L"MgpuHost";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
-    DWORD ex_style = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    // A TEST (2026-12-08): HostTestWindow=1 in mgpu.ini - the window a quarter of the display, at its top left, the
+    // picture scaled into it (the swap chain keeps the frame's size). The game's own picture stays visible around it,
+    // so the two can be compared at once: asked for while looking for Windows' Auto HDR on this program's picture.
+    // And it is an ordinary window then - a click on it brings it to the front, so that the Xbox Game Bar (Win+G)
+    // takes THIS program as the game in front and its HDR intensity slider works on this picture.
+    // HostTestWindow=2: the window as it always is (as large as the display, the mouse passes through, never in
+    // front) - until Home is pressed: then it comes to the front, as an ordinary window, and Home again gives the
+    // front back to the game. So the game can be played up to the place the Game Bar's slider is to be tried at.
+    // (No panel in this mode: Home is taken for this.)
+    const int test_mode = IniGet(L"HostTestWindow", 0);
+    const bool test_window = test_mode != 0;
+    g_sdrhdr_tune_show = test_window;
+    if (test_mode == 1) { click_through = false; g_test_front = true; }
+    DWORD ex_style = test_mode == 1 ? WS_EX_TOPMOST : (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
     if (click_through) ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    const int win_w = (screen.right - screen.left) / (test_mode == 1 ? 2 : 1), win_h = (screen.bottom - screen.top) / (test_mode == 1 ? 2 : 1);
     g_window = CreateWindowExW(ex_style, wc.lpszClassName, L"MGPU Link output", WS_POPUP,
-                               screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top,
+                               screen.left, screen.top, win_w, win_h,
                                nullptr, nullptr, wc.hInstance, nullptr);
+    if (test_window) Log("window: HostTestWindow=%d - %s (%dx%d) (a test)", test_mode,
+                         test_mode == 1 ? "a quarter of the display at its top left, the picture scaled into it; a click brings it to the front"
+                                        : "as always, until Home brings it to the front (Home again: the game is in front again)",
+                         win_w, win_h);
     if (g_window == nullptr) Fail("window", static_cast<long>(GetLastError()));
     if (click_through) SetLayeredWindowAttributes(g_window, 0, 255, LWA_ALPHA);
     Log("window: %s", click_through ? "the mouse passes through to the game" : "NOT click-through (--no-click-through)");
@@ -2508,10 +3015,35 @@ int main(int argc, char **argv)
     Ptr<ID3D12CommandQueue> queue;
     Check(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue.put())), "queue");
 
+    // SDR GAME, HDR OUT: decided here, before the chain is made
+    SdrHdr sdrhdr;
+    g_sdrhdr_display_peak = display_peak > 0.0f ? static_cast<unsigned>(display_peak + 0.5f) : 0u;
+    g_sdrhdr_state = 0;
+    if (g_sdrhdr_want)
+    {
+        if (hdr->color_space != 1u) g_sdrhdr_state = 2;
+        else if (!display_hdr) g_sdrhdr_state = 3;
+        else if (!sdrhdr.prepare(device.get())) g_sdrhdr_state = 4;
+        else { sdrhdr.on = true; g_sdrhdr_state = 1; }
+        if (sdrhdr.on)
+        {
+            const int n = ReadSdrWhite();
+            if (n > 0) InterlockedExchange(&g_sdrhdr_win_white, n);
+            Log("SDR game, HDR out: the picture's white is %d nits (%s)", n > 0 ? n : 200,
+                n > 0 ? "Windows' SDR content brightness for this display, followed as it is moved" : "Windows' own could NOT be read: 200 is used");
+            const HANDLE wt = CreateThread(nullptr, 0, SdrWhiteThread, nullptr, 0, nullptr);
+            if (wt != nullptr) CloseHandle(wt);
+        }
+        Log("SDR game, HDR out: %s (the display: %s, peak %.0f nits as it says)",
+            g_sdrhdr_state == 1 ? "ON - the SDR frame goes out as an HDR10 signal, its bright part raised"
+            : g_sdrhdr_state == 2 ? "not for this game: its picture is not an sRGB one"
+            : g_sdrhdr_state == 3 ? "not now: the display is not in HDR (Windows' HDR switch)" : "could NOT be set up: off",
+            display_hdr ? "HDR" : "SDR", display_peak);
+    }
     DXGI_SWAP_CHAIN_DESC1 sc = {};
     sc.Width = width;
     sc.Height = height;
-    sc.Format = color_fmt;
+    sc.Format = sdrhdr.on ? DXGI_FORMAT_R10G10B10A2_UNORM : color_fmt;
     sc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     sc.SampleDesc.Count = 1;
     sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -2531,7 +3063,19 @@ int main(int argc, char **argv)
         case 3u: dxgi_cs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
         default: break;
         }
-        if (dxgi_cs >= 0)
+        if (sdrhdr.on)
+        {   // SDR GAME, HDR OUT: this chain is HDR10, whatever the game's chain is
+            const HRESULT hr = swapchain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            Log("swap chain %ux%u format %u, HDR10 for an SDR game (SDR game, HDR out; hr=0x%08lX)", width, height,
+                static_cast<unsigned>(sc.Format), static_cast<unsigned long>(hr));
+            if (FAILED(hr))
+            {
+                if (sc.Format != color_fmt) Fail("SDR game, HDR out: the swap chain did not take HDR10 (HostSdrHdr=0 in mgpu.ini turns it off)", hr);
+                sdrhdr.on = false; g_sdrhdr_state = 4;
+                (void)swapchain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            }
+        }
+        else if (dxgi_cs >= 0)
         {
             const HRESULT hr = swapchain->SetColorSpace1(static_cast<DXGI_COLOR_SPACE_TYPE>(dxgi_cs));
             Log("swap chain %ux%u format %u, colour space %d as the game's chain states it (hr=0x%08lX)", width, height,
@@ -2800,6 +3344,12 @@ int main(int argc, char **argv)
     unsigned long long hl_dump_at = 0ull;            // the frame they were taken from (0 = none pending)
     bool tm_was = false;
     unsigned long long tm_frames = 0;
+    if (sdrhdr.on)
+    {   // SDR GAME, HDR OUT: its texture and views (the relay's finished frame, when there is a relay)
+        ID3D12Resource *sframes[4] = { s_col[0].get(), s_col[1].get(), s_col[2].get(), s_col[3].get() };
+        if (!sdrhdr.attach(device.get(), color_fmt, width, height, ring, sframes, g_nr_state == 1 ? nr.fin.get() : nullptr))
+            Fail("SDR game, HDR out: its texture could not be made (HostSdrHdr=0 in mgpu.ini turns it off)");
+    }
     Osd osd;
     // Set up when a switch is on - now or later, the panel changes them while playing.
     const auto osd_start = [&] {
@@ -2807,7 +3357,8 @@ int main(int argc, char **argv)
         osd.tried = true;
         const unsigned sc = hdr->osd_scale10 ? hdr->osd_scale10 : 20u;
         ID3D12Resource *frames[4] = { s_col[0].get(), s_col[1].get(), s_col[2].get(), s_col[3].get() };
-        if (osd.init(device.get(), color_fmt, hdr->color_space == 3u, sc, ring, frames))
+        if (sdrhdr.on) { for (int q = 0; q < 4; ++q) frames[q] = sdrhdr.out.get(); }   // the display's text goes on the HDR picture
+        if (osd.init(device.get(), sdrhdr.on ? DXGI_FORMAT_R10G10B10A2_UNORM : color_fmt, sdrhdr.on || hdr->color_space == 3u, sc, sdrhdr.on ? 4u : ring, frames))
             Log("on-screen display on (switches 0x%X, corner %u, scale x%.1f, %s)", static_cast<unsigned>(hdr->osd_flags),
                 static_cast<unsigned>(hdr->osd_corner), sc / 10.0, osd.blend ? "see-through panel" : "opaque box");
         else Log("on-screen display could not be set up for format %u: off", hdr->color_fmt);
@@ -2864,6 +3415,10 @@ int main(int argc, char **argv)
     bool count_have = false;
     double mult_ema = 1.0, call_ema_ms = -1.0, period_ema_ms = 26.0;
     long long t_prev_call = 0, t_osd = Qpc();
+    long long t_stat = Qpc();                 // THE STATE, FOR THE PANEL: the two rates, counted over a second
+    unsigned long long stat_presented = 0;
+    UINT stat_count = 0;
+    bool stat_count_have = false;
     unsigned long long osd_presented = 0;
     Stat st_mult;
     unsigned long long rep_presented = 0;
@@ -3036,6 +3591,30 @@ int main(int argc, char **argv)
                 !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000))
                 key = 1;
             poll_was = down;
+        }
+        if (key != 0 && test_mode == 2)
+        {   // HostTestWindow=2 (a test): Home brings this window to the front / gives the front back to the game
+            key = 0;
+            const long long t_key = Qpc();
+            if (t_toggle == 0 || ms(t_toggle, t_key) > 400.0)
+            {
+                t_toggle = t_key;
+                g_test_front = !g_test_front;
+                LONG_PTR ex = GetWindowLongPtrW(g_window, GWL_EXSTYLE);
+                if (g_test_front) ex &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+                else { ex |= WS_EX_NOACTIVATE; if (click_through) ex |= WS_EX_TRANSPARENT; }
+                SetWindowLongPtrW(g_window, GWL_EXSTYLE, ex);
+                SetWindowPos(g_window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | (g_test_front ? 0u : SWP_NOACTIVATE));
+                BOOL ok = FALSE;
+                if (g_test_front) ok = SetForegroundWindow(g_window);
+                else
+                {
+                    if (game_window == nullptr || !IsWindow(game_window)) game_window = FindGameWindow(game_pid);
+                    if (game_window != nullptr) ok = SetForegroundWindow(game_window);
+                }
+                Log("HostTestWindow=2: Home - %s (%s)", g_test_front ? "this window to the front" : "the front back to the game",
+                    ok ? "done" : "Windows did not allow it: a click does it");
+            }
         }
         if (key != 0)
         {
@@ -3277,7 +3856,7 @@ int main(int argc, char **argv)
                 // area named at its creation is the whole depth, which is where MFG Unlock takes the extents from.
                 // see A GAME ADD-ON'S DLSS 5 THROUGH THE STAND-IN CALL: steps 1 and 2
                 // see THE HUD-LESS FRAME: in, and whether it is used (the share the frame before measured)
-                if (hl.ok && g_hl_enable && fresh && has_in && (meta.flags & MGPU_LINK_HAS_UI) != 0u)
+                if (hl.ok && g_hl_enable && !sdrhdr.on && fresh && has_in && (meta.flags & MGPU_LINK_HAS_UI) != 0u)
                 {   // THE UI LAYER (Cyberpunk 2077: its HUD is drawn into a layer of its own, laid over the scene in the final
                     // pass - there is no picture without it): frame generation is told the HUD as UI colour and alpha
                     const double sh = hl.share();
@@ -3324,7 +3903,7 @@ int main(int argc, char **argv)
                         else { g_hl_dump_req = 0; Log("the UI layer: the two pictures could not be kept (no readback memory)"); }
                     }
                 }
-                else if (hl.ok && g_hl_enable && fresh && has_in && (meta.flags & MGPU_LINK_HAS_HUDLESS) != 0u)
+                else if (hl.ok && g_hl_enable && !sdrhdr.on && fresh && has_in && (meta.flags & MGPU_LINK_HAS_HUDLESS) != 0u)
                 {
                     const double sh = hl.share();
                     if (sh >= 0.0) g_hl_share = sh;
@@ -3551,6 +4130,11 @@ int main(int argc, char **argv)
             }
             Ptr<ID3D12Resource> backbuffer;
             Check(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(backbuffer.put())), "back buffer");
+            // SDR GAME, HDR OUT: the two levels from the panel's one slider as it is now
+            float sdr_white = 200.0f, sdr_peak = 600.0f;
+            SdrHdrLevels(&sdr_white, &sdr_peak);
+            float sdr_expo = 1.5f, sdr_sat = 1.0f, sdr_dark = 0.0f;
+            SdrHdrTune(&sdr_expo, &sdr_sat, &sdr_dark);
             const D3D12_RESOURCE_BARRIER bb_in = Transition(backbuffer.get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
             list->ResourceBarrier(1, &bb_in);
             if (nr_shown)
@@ -3573,9 +4157,23 @@ int main(int argc, char **argv)
                     Transition(nr.pq.get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     Transition(nr.pqb.get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) };
                 list->ResourceBarrier(tm_shown ? 6u : 4u, a);
-                list->CopyResource(backbuffer.get(), nr.fin.get());
+                if (sdrhdr.on)
+                {   // SDR GAME, HDR OUT: from the relay's finished frame
+                    const D3D12_RESOURCE_BARRIER r0 = Transition(nr.fin.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    list->ResourceBarrier(1, &r0);
+                    sdrhdr.run(list.get(), 4u, sdr_white, sdr_peak, sdr_expo, sdr_sat, sdr_dark);
+                    const D3D12_RESOURCE_BARRIER r1 = Transition(nr.fin.get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    list->ResourceBarrier(1, &r1);
+                    list->CopyResource(backbuffer.get(), sdrhdr.out.get());
+                }
+                else list->CopyResource(backbuffer.get(), nr.fin.get());
                 const D3D12_RESOURCE_BARRIER b = Transition(nr.fin.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 list->ResourceBarrier(1, &b);
+            }
+            else if (sdrhdr.on)
+            {   // SDR GAME, HDR OUT: the frame as an HDR10 signal, and that to the back buffer
+                sdrhdr.run(list.get(), k, sdr_white, sdr_peak, sdr_expo, sdr_sat, sdr_dark);
+                list->CopyResource(backbuffer.get(), sdrhdr.out.get());
             }
             else list->CopyResource(backbuffer.get(), s_col[k].get());
             osd.record(list.get(), backbuffer.get(), width, height, hdr->osd_corner, k);
@@ -3915,6 +4513,16 @@ int main(int argc, char **argv)
                     cursor_was = showing;
                 }
             }
+        }
+        if (ms(t_stat, t_wake) >= 1000.0)
+        {   // THE STATE, FOR THE PANEL
+            const double secs = ms(t_stat, t_wake) / 1000.0;
+            const double fg = static_cast<double>(presented - stat_presented) / secs;
+            double fo = fg;
+            if (count_have && stat_count_have) fo = static_cast<double>(static_cast<UINT>(count_prev - stat_count)) / secs;
+            if (fo > 4000.0 || fo < fg * 0.5) fo = fg;   // the first count after a new swap chain
+            g_stat_fps_game = fg; g_stat_fps_out = fo;
+            stat_presented = presented; stat_count = count_prev; stat_count_have = count_have; t_stat = t_wake;
         }
         if (!osd.ok) osd_start();
         if (osd.ok && ms(t_osd, t_wake) >= 500.0)

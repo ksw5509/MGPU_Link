@@ -109,6 +109,10 @@ bool OnOpenOverlay(reshade::api::effect_runtime *, bool open, reshade::api::inpu
     return false;
 }
 
+// The 5 s report is some ten lines, written on the thread that presents: each one went to the disk by itself. While
+// the report is written they are held and go in one write at its end (2026-12-09). Every other line goes at once, as
+// before - a line before a fault must not be lost.
+bool g_log_hold = false;
 void Log(const char *fmt, ...)
 {
     char line[2048];
@@ -121,7 +125,7 @@ void Log(const char *fmt, ...)
     if (g_log)
     {
         fprintf(g_log, "%02u:%02u:%02u.%03u %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
-        fflush(g_log);
+        if (!g_log_hold) fflush(g_log);
     }
 }
 
@@ -394,6 +398,11 @@ extern int g_sdrhdr_tune_lift, g_sdrhdr_tune_mid, g_sdrhdr_tune_sat, g_sdrhdr_tu
 extern unsigned g_sdrhdr_display_peak;
 extern unsigned g_tile_act, g_tile_total, g_tile_bytes, g_tile_state, g_tile_whole;
 extern bool g_ui_shadow;
+extern int g_hud_find_show;
+extern bool g_hud_find;
+extern int g_find_state;
+extern double g_find_share;
+extern unsigned long long g_find_used_n, g_find_judged_n;
 extern bool g_ptr_restore;
 extern bool g_menu_hold_dirty;
 extern int g_hl_state;
@@ -934,8 +943,15 @@ bool CamLoad()
         g_menu_fg = IniGet(L"HostMenuFg", 1) != 0;   // absent (a file from before 2026-12-05): on
         g_hl_enable = IniGet(L"HostHudLess", 1) != 0;
     }
-    g_ui_shadow = IniGet(L"HostUiShadow", 0) != 0;
-    g_hl_tiles = IniGet(L"HostHudTiles", 0) != 0;
+    // The 2 pixels around the HUD are part of the HUD switch now (2026-12-09, asked for: fewer HUD switches): always
+    // with the layer way. The old key HostUiShadow is not read any more (0 in every file the panel wrote);
+    // HostUiExact=1, typed into the file, takes the HUD's own pixels alone as before.
+    g_ui_shadow = IniGet(L"HostUiExact", 0) == 0;
+    // THE HUD REGION IN TILES is part of the HUD switch now (2026-12-09, asked for: fewer HUD switches). The old key
+    // HostHudTiles is not read any more (it stands at 0 in every file the panel wrote). HostHudWhole=1, typed into the
+    // file, takes the region whole as before.
+    g_hl_tiles = IniGet(L"HostHudWhole", 0) == 0;
+    g_hud_find_show = IniGet(L"HostHudFindShow", 0);   // a test, typed into the file: the found HUD tinted magenta on the picture
     g_sdrhdr_want = IniGet(L"HostSdrHdr", 0) != 0;
     g_sdrhdr_level = IniGet(L"HostSdrHdrLevel", 50);
     if (g_sdrhdr_level < 0) g_sdrhdr_level = 0; if (g_sdrhdr_level > 100) g_sdrhdr_level = 100;
@@ -944,6 +960,9 @@ bool CamLoad()
     // (2026-12-08, the user's file). The bright end's limit is the display's own.
     g_sdrhdr_peak = 0;
     g_ui_auto = IniGet(L"LinkUiAuto", 0) != 0;   // the add-on's own key (it writes it when the switch is moved)
+    // ONE SWITCH for a game that is not on the list (2026-12-09): the layer found by itself (the add-on, LinkUiAuto) and
+    // the HUD found by what stays on the screen (this program, HostHudFind). A file from before has only the first.
+    g_hud_find = IniGet(L"HostHudFind", g_ui_auto ? 1 : 0) != 0;
     g_ptr_restore = IniGet(L"PtrRestore", 1) != 0;   // the add-on's own key as well
     g_menu_hold = IniGet(L"HostMenuFps", 180);
     if (g_menu_hold != 0 && (g_menu_hold < 30 || g_menu_hold > 480)) g_menu_hold = 180;
@@ -965,8 +984,7 @@ void CamSave(bool on)
     IniSet(L"HostMenuFg", g_menu_fg ? 1 : 0);
     IniSet(L"HostHudLess", g_hl_enable ? 1 : 0);
     IniSet(L"HostMenuFps", g_menu_hold);
-    IniSet(L"HostUiShadow", g_ui_shadow ? 1 : 0);
-    IniSet(L"HostHudTiles", g_hl_tiles ? 1 : 0);
+    IniSet(L"HostHudFind", g_hud_find ? 1 : 0);
     IniSet(L"HostSdrHdr", g_sdrhdr_want ? 1 : 0);
     IniSet(L"HostSdrHdrLevel", g_sdrhdr_level);
 }
@@ -1003,6 +1021,34 @@ void MakeTexture(ID3D12Device *device, UINT width, UINT height, DXGI_FORMAT form
     Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(out)), what);
 }
 
+// Is this window there to be seen on the display `screen`: visible, not minimised, of some size, on that display, and
+// not cloaked (DWM hides a cloaked window though it calls itself visible; dwmapi.dll is asked by name, it is not linked).
+// `why` (may be null): 1 not visible, 2 minimised, 3 no size, 4 not on the display, 5 cloaked; 0 = seen.
+bool WindowSeen(HWND wnd, const RECT &screen, int *why)
+{
+    int w = 0;
+    RECT r = {}, x = {};
+    if (!IsWindowVisible(wnd)) w = 1;
+    else if (IsIconic(wnd)) w = 2;
+    else if (!GetWindowRect(wnd, &r) || r.right - r.left < 8 || r.bottom - r.top < 8) w = 3;
+    else if (!IntersectRect(&x, &r, &screen)) w = 4;
+    else
+    {
+        typedef HRESULT (WINAPI *attr_fn)(HWND, DWORD, PVOID, DWORD);
+        static attr_fn attr = nullptr;
+        static bool tried = false;
+        if (!tried)
+        {
+            tried = true;
+            const HMODULE m = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (m != nullptr) attr = reinterpret_cast<attr_fn>(reinterpret_cast<void *>(GetProcAddress(m, "DwmGetWindowAttribute")));
+        }
+        DWORD cloaked = 0;
+        if (attr != nullptr && SUCCEEDED(attr(wnd, 14u /* DWMWA_CLOAKED */, &cloaked, sizeof cloaked)) && cloaked != 0u) w = 5;
+    }
+    if (why != nullptr) *why = w;
+    return w == 0;
+}
 D3D12_RESOURCE_BARRIER Transition(ID3D12Resource *resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {
     D3D12_RESOURCE_BARRIER b = {};
@@ -1238,7 +1284,7 @@ void DrawState(mgpu_link_header *h)
     n = g_card_n; cpu = g_cpu_pct;
     ReleaseSRWLockShared(&g_stat_lock);
     const LONG st = g_stat_state;
-    if (st == 3) ImGui::TextDisabled("그래픽 카드 상태를 읽을 수 없습니다 (NVIDIA 드라이버의 nvml.dll이 없거나 NVIDIA 카드가 없음).");
+    if (st == 3) ImGui::TextDisabled("그래픽 카드 상태를 읽을 수 없습니다 (NVIDIA 카드 전용).");
     else if (st == 4) ImGui::TextDisabled("그래픽 카드 상태를 읽을 수 없습니다.");
     else if (n == 0) ImGui::TextDisabled("그래픽 카드 상태를 읽는 중...");
     for (int pass = 0; pass < 3; ++pass)   // the render card first, then this program's, then any other
@@ -1255,18 +1301,18 @@ void DrawState(mgpu_link_header *h)
                         c.role == 2 ? "렌더 카드" : c.role == 1 ? "출력 카드" : "그래픽 카드", c.name, u, t, w, v);
         }
     if (cpu >= 0) ImGui::Text("CPU 사용률 %d%%", cpu);
-    ImGui::TextDisabled("이 패널이 열려 있는 동안 1초마다 갱신됩니다. 카드 값은 NVIDIA 드라이버에서 읽습니다. CPU 온도는 표시하지 못합니다.");
+    ImGui::TextDisabled("1초마다 갱신됩니다.");
 }
 void DrawLinkTab(reshade::api::effect_runtime *)
 {
     mgpu_link_header *h = g_hdr;
     if (h == nullptr) { ImGui::TextUnformatted("아직 게임과 연결되지 않았습니다."); return; }
-    ImGui::TextDisabled("Home 키로 이 패널을 열고 닫습니다. 프레임 생성과 DLSS 5 애드온은 옆 탭에 있습니다.");
+    ImGui::TextDisabled("Home 키로 열고 닫습니다. 프레임 생성 설정은 옆 탭에 있습니다.");
 
     DrawState(h);
 
     ImGui::SeparatorText("게임 프레임 제한");
-    ImGui::TextDisabled("게임이 그리는 프레임(베이스 프레임)을 렌더 카드 쪽에서 묶습니다. 프레임 생성으로 늘어난 프레임은 여기에 배수를 곱한 값입니다.");
+    ImGui::TextDisabled("게임이 그리는 프레임(베이스 프레임)의 제한입니다.");
     {
         const int mode = Shown(MGPU_LINK_SET_LOCK_MODE, static_cast<int>(h->lock_mode));
         if (ImGui::RadioButton("자동 (주사율 ÷ 프레임 생성 배수)", mode == 2)) SendSetting(MGPU_LINK_SET_LOCK_MODE, 2);
@@ -1285,14 +1331,14 @@ void DrawLinkTab(reshade::api::effect_runtime *)
         }
         const unsigned now = h->lock_now_fps100;
         if (g_tab_auto_rest)
-            ImGui::TextWrapped("현재: 배수가 계속 올라가서(다이내믹 배수) 자동 제한을 쉬는 중입니다. 게임은 묶지 않습니다. (x%u, 디스플레이 %u Hz)",
+            ImGui::TextWrapped("현재: 다이내믹 배수라 자동 제한을 쉬는 중입니다. (x%u, 디스플레이 %u Hz)",
                                g_tab_mult, g_tab_refresh);
         else if (now != 0u && g_tab_mult != 0u)
             ImGui::Text("현재: 게임 %.2f fps, x%u = %.1f fps (디스플레이 %u Hz)", now / 100.0, g_tab_mult,
                         now / 100.0 * g_tab_mult, g_tab_refresh);
         else if (now != 0u) ImGui::Text("현재: 게임 %.2f fps", now / 100.0);
         else ImGui::TextUnformatted("현재: 게임 프레임 제한 없음");
-        ImGui::TextDisabled("자동은 MFG Unlock의 배수를 따릅니다. 120 Hz 기준 x2는 57.7, x3은 38.5, x4는 28.8입니다.");
+        ImGui::TextDisabled("자동은 프레임 생성의 배수를 따릅니다.");
         if (mode != 0)
         {   // 2026-12-06: a menu's work is done a little each frame (Cyberpunk 2077): held low, keys act as if held and
             // the save list fills slowly; not held at all, the game takes the cards and frames hardly get across
@@ -1307,7 +1353,7 @@ void DrawLinkTab(reshade::api::effect_runtime *)
                 g_menu_hold_dirty = true;
                 CamSave(g_cam_enable);
             }
-            ImGui::TextDisabled("메뉴에서 방향키가 계속 눌리거나 세이브 목록이 느리면 올리고, 메뉴 화면 fps가 낮으면 내리세요.");
+            ImGui::TextDisabled("메뉴에서 키가 계속 눌리면 올리고, 메뉴가 끊기면 내리세요.");
         }
         bool even = g_even_enable;
         if (ImGui::Checkbox("디스플레이 주사율을 넘지 않기 (일찍 온 프레임은 기다림)", &even)) { g_even_enable = even; CamSave(g_cam_enable); }
@@ -1321,28 +1367,28 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             cap_drag = ImGui::IsItemActive();
             if (ImGui::IsItemDeactivatedAfterEdit()) { g_even_fps100 = (cap < hz * 8 / 10 ? hz * 8 / 10 : (cap > hz ? hz : cap)) * 100; CamSave(g_cam_enable); }
         }
-        if (!g_even_enable) ImGui::TextDisabled("꺼짐: 프레임을 오는 대로 표시합니다. 주사율을 넘으면 테어링이 생길 수 있습니다.");
+        if (!g_even_enable) ImGui::TextDisabled("꺼짐: 주사율을 넘으면 테어링이 생길 수 있습니다.");
         else if (g_even_state == 1)
-            ImGui::Text("프레임 간격 최소 %.2f ms (게임 %.2f fps 이하에서 동작). 최근 %u프레임 중 일찍 온 것 %u, 기다린 것 %u (평균 %.2f ms), 건너뛴 것 %u",
+            ImGui::Text("최소 간격 %.2f ms (게임 %.2f fps 이하). 최근 %u프레임: 일찍 옴 %u, 기다림 %u (평균 %.2f ms), 건너뜀 %u",
                         g_even_min_ms, g_even_room_fps, g_even_frames_n, g_even_early_n, g_even_held_n, g_even_mean_ms, g_even_dropped_n);
         else if (g_even_state == 2)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "동작 안 함: 게임 프레임이 %.2f fps 이하여야 합니다.", g_even_room_fps);
-        else ImGui::TextDisabled("프레임 생성 배수와 주사율을 확인하는 중입니다.");
+        else ImGui::TextDisabled("배수와 주사율을 확인하는 중입니다.");
         bool vs = g_vsync;
         if (ImGui::Checkbox("수직동기화 (주사율보다 빨라도 테어링 없음)", &vs)) { g_vsync = vs; CamSave(g_cam_enable); }
-        ImGui::TextDisabled("VRR에서는 주사율 아래의 프레임에 영향이 없습니다. 바로 적용됩니다.");
+        ImGui::TextDisabled("VRR에서는 주사율 아래에 영향이 없습니다.");
     }
 
     ImGui::SeparatorText("SDR 게임을 HDR로 출력");
     {   // SDR GAME, HDR OUT (2026-12-08)
         bool sh = g_sdrhdr_want;
         if (ImGui::Checkbox("SDR 게임을 HDR로 출력 (다음 실행부터 적용)", &sh)) { g_sdrhdr_want = sh; CamSave(g_cam_enable); }
-        if (g_sdrhdr_state == 1) ImGui::TextDisabled("사용 중. Windows의 자동 HDR은 꺼 두세요(켜 두면 지연 시간이 표시되지 않습니다).");
-        else if (g_sdrhdr_state == 2) ImGui::TextDisabled("이 게임은 이미 HDR로 나오는 게임이라 해당되지 않습니다.");
-        else if (g_sdrhdr_state == 3) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "디스플레이가 HDR 상태가 아닙니다. Windows에서 HDR을 켠 뒤 게임을 다시 실행하세요.");
+        if (g_sdrhdr_state == 1) ImGui::TextDisabled("사용 중. Windows 자동 HDR은 꺼 두세요.");
+        else if (g_sdrhdr_state == 2) ImGui::TextDisabled("이미 HDR로 나오는 게임입니다.");
+        else if (g_sdrhdr_state == 3) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Windows에서 HDR을 켜고 게임을 다시 실행하세요.");
         else if (g_sdrhdr_state == 4) ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "준비하지 못했습니다. mgpu_host.log를 확인하세요.");
         else if (g_sdrhdr_want) ImGui::TextDisabled("다음 실행부터 적용됩니다.");
-        else ImGui::TextDisabled("HDR이 아닌 게임의 화면을 출력 카드에서 HDR 신호로 바꿔 내보냅니다. 밝은 부분만 더 밝게 올립니다.");
+        else ImGui::TextDisabled("HDR이 없는 게임을 HDR로 바꿔 내보냅니다.");
         if (g_sdrhdr_want || g_sdrhdr_state == 1)
         {
             int lv = g_sdrhdr_level;
@@ -1351,20 +1397,20 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             if (ImGui::IsItemDeactivatedAfterEdit()) CamSave(g_cam_enable);
             float lw = 0.0f, lp = 0.0f;
             SdrHdrLevels(&lw, &lp);
-            ImGui::TextDisabled("0이면 SDR과 같은 화면이고, 올릴수록 밝은 부분은 더 밝게, 그림자는 더 어둡게, 색은 조금 진하게 됩니다. 바로 적용됩니다.");
-            ImGui::TextDisabled("화면 전체 밝기는 Windows 설정(디스플레이 > HDR)의 'SDR 콘텐츠 밝기'를 따라갑니다.");
-            ImGui::TextDisabled("지금: 화면 밝기 %d nits%s, 가장 밝은 부분 %d nits (디스플레이 표시값 %u nits)",
-                                static_cast<int>(lw + 0.5f), g_sdrhdr_win_white > 0 ? "" : " (Windows 값을 읽지 못해 기본값)",
+            ImGui::TextDisabled("0은 SDR 그대로. 올릴수록 밝은 곳은 더 밝게, 그림자는 더 어둡게, 색은 진하게.");
+            ImGui::TextDisabled("전체 밝기는 Windows의 'SDR 콘텐츠 밝기'를 따릅니다.");
+            ImGui::TextDisabled("지금: 화면 %d nits%s, 최대 %d nits (디스플레이 %u nits)",
+                                static_cast<int>(lw + 0.5f), g_sdrhdr_win_white > 0 ? "" : " (기본값)",
                                 static_cast<int>(lp + 0.5f), g_sdrhdr_display_peak);
-            ImGui::TextDisabled("켜져 있는 동안 HUD 잔상 줄이기는 쓰이지 않습니다.");
+            ImGui::TextDisabled("켜면 HUD 잔상 줄이기는 동작하지 않습니다.");
             if (g_sdrhdr_tune_show)
             {   // a test (HostTestWindow): the three amounts the one slider stands for, to be matched by eye and then fixed in the code
-                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "[시험용] Game Bar와 맞추기 - 저장되지 않습니다. 맞는 값 네 개를 알려 주세요.");
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "[시험용] 저장되지 않습니다.");
                 ImGui::SliderInt("전체 밝기 올림 (%)", &g_sdrhdr_tune_lift, 0, 50);
                 ImGui::SliderInt("중간 밝기 올림", &g_sdrhdr_tune_mid, 0, 100);
                 ImGui::SliderInt("색 진하기 (%)", &g_sdrhdr_tune_sat, 80, 150);
                 ImGui::SliderInt("어두운 부분 누름 (%)", &g_sdrhdr_tune_dark, 0, 60);
-                ImGui::TextDisabled("셋 다 HDR 강도에 비례합니다(강도 0이면 효과 없음). HDR 강도를 Game Bar 슬라이더와 같은 위치에 두고 맞추세요.");
+                ImGui::TextDisabled("HDR 강도에 비례합니다.");
             }
         }
     }
@@ -1377,14 +1423,13 @@ void DrawLinkTab(reshade::api::effect_runtime *)
         if (st == 2)
             ImGui::Text("%s 게임 카메라로 처리한 프레임 %llu, 그렇지 않은 프레임 %llu", g_cam_enable ? "사용 중." : "꺼짐: 추정 카메라 사용.",
                         g_cam_frames_game, g_cam_frames_none + g_cam_frames_gap);
-        else if (st == 1) ImGui::TextDisabled("대기 중: 이쪽에 아직 Streamline이 없습니다 (MFG Unlock에서 DLSS-G와 Add frame generation 선택).");
-        else if (st == 0) ImGui::TextDisabled("이번 실행을 시작할 때 꺼져 있었습니다. 게임을 다시 시작하면 적용됩니다.");
+        else if (st == 1) ImGui::TextDisabled("대기 중: MFG Unlock 탭에서 프레임 생성을 켜세요.");
+        else if (st == 0) ImGui::TextDisabled("게임을 다시 시작하면 적용됩니다.");
         else ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.23f, 1.0f), "설정하지 못했습니다 (단계 %d). 추정 카메라를 사용합니다.", static_cast<int>(-st));
-        ImGui::TextDisabled("게임 자체 프레임 생성이 받는 것과 같은 정보입니다: 시야각, 프레임 사이의 카메라 움직임.");
+        ImGui::TextDisabled("시야각과 카메라 움직임을 프레임 생성에 넘깁니다.");
         bool mf = g_menu_fg;
         if (ImGui::Checkbox("메뉴, 로딩 화면에서도 프레임 생성", &mf)) { g_menu_fg = mf; CamSave(g_cam_enable); }
-        ImGui::TextDisabled("게임이 움직임 정보(모션 벡터)를 주지 않는 화면입니다. 움직임이 없는 것으로 넘겨서 프레임을 만듭니다.");
-        ImGui::TextDisabled("이런 화면에는 DLSS 5를 적용하지 않습니다. 메뉴에서 화면이 이상하면 끄세요.");
+        ImGui::TextDisabled("메뉴 화면이 이상하면 끄세요. 이런 화면에는 DLSS 5를 적용하지 않습니다.");
         bool hl = g_hl_enable;
         if (ImGui::Checkbox("HUD 없는 화면도 프레임 생성에 넘기기 (HUD 잔상 줄이기)", &hl))
         {
@@ -1392,57 +1437,56 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             SendSetting(MGPU_LINK_SET_HUDLESS, hl ? 1 : 0);
         }
         if (g_hl_state == 0)
-            ImGui::TextDisabled(g_hl_enable ? "이번 실행에는 오지 않습니다. 이 게임에서 HUD 없는 화면을 얻는 방법이 아직 없습니다 (방금 켰다면 다음 실행부터)." : "꺼짐. 다음 실행부터 게임에서 보내지도 않습니다.");
-        else if (!g_hl_enable) ImGui::TextDisabled("꺼짐 (게임은 이번 실행이 끝날 때까지 계속 보냅니다).");
-        else if (g_hl_state == 1) ImGui::TextDisabled("기다리는 중: 게임에서 아직 오지 않았습니다.");
-        else if (g_hl_state == 2) ImGui::TextDisabled("사용 중. 화면과 다른 부분(HUD) %.1f%%, 넘긴 프레임 %llu", g_hl_share * 100.0, g_hl_used_n);
-        else if (g_hl_state == 4) ImGui::TextDisabled("사용 중 (HUD 레이어 방식). HUD가 덮은 부분 %.1f%%, 넘긴 프레임 %llu", g_hl_share * 100.0, g_hl_used_n);
+            ImGui::TextDisabled(g_hl_enable ? "이 게임에서는 HUD를 찾지 못했습니다 (방금 켰다면 다음 실행부터)." : "꺼짐.");
+        else if (!g_hl_enable) ImGui::TextDisabled("꺼짐 (전송은 다음 실행부터 멈춥니다).");
+        else if (g_hl_state == 1) ImGui::TextDisabled("기다리는 중입니다.");
+        else if (g_hl_state == 2) ImGui::TextDisabled("사용 중. HUD %.1f%%, 넘긴 프레임 %llu", g_hl_share * 100.0, g_hl_used_n);
+        else if (g_hl_state == 4) ImGui::TextDisabled("사용 중 (HUD 레이어). HUD %.1f%%, 넘긴 프레임 %llu", g_hl_share * 100.0, g_hl_used_n);
         else if (g_hl_state == 5)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 받은 레이어가 화면의 %.0f%%를 덮어 HUD로 보기 어렵습니다 (메뉴 화면이면 정상).", g_hl_share * 100.0);
-        else ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 화면과 %.0f%%가 달라 HUD만 빠진 화면이 아닙니다 (메뉴 화면이면 정상).", g_hl_share * 100.0);
-        ImGui::TextDisabled("DLSS 5를 켜면 HUD 없는 화면에 적용한 뒤 HUD를 다시 얹습니다.");
-        {   // THE HUD REGION IN TILES (2026-12-07): experimental, off unless switched on; at once
-            bool ht = g_hl_tiles;
-            if (ImGui::Checkbox("[실험적 기능] HUD가 있는 부분만 받기 (지연 줄이기)", &ht)) { g_hl_tiles = ht; CamSave(g_cam_enable); }
-            if (!g_hl_tiles) ImGui::TextDisabled("꺼짐: HUD용 화면을 통째로 받습니다. 켜면 HUD가 있는 칸만 받아 카드 사이 전송량이 줄어듭니다. 바로 적용됩니다.");
-            else if (g_tile_state == 3) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "이 해상도에서는 쓸 수 없습니다. 통째로 받습니다.");
-            else if (g_tile_state == 2)
-                ImGui::TextDisabled("사용 중. HUD가 있는 칸 %u / %u, 최근 프레임 %.1f MB (통째로는 %.1f MB)", g_tile_act, g_tile_total,
-                                    g_tile_bytes / 1048576.0, g_tile_whole / 1048576.0);
-            else ImGui::TextDisabled("기다리는 중: HUD 위치를 아직 재지 못했습니다 (HUD 화면이 오고 프레임 생성이 켜져 있어야 합니다).");
-            ImGui::TextDisabled("새로 나타난 HUD는 최대 16프레임 뒤(게임 40fps면 약 0.4초)부터 HUD로 처리됩니다. HUD가 깜빡이거나 잔상이 늘면 끄세요.");
-        }
-        {   // THE UI LAYER, FOUND BY ITSELF (2026-12-06): experimental
-            bool ua = g_ui_auto;
-            if (ImGui::Checkbox("[실험적 기능] HUD 레이어 자동 감지 (다음 실행부터)", &ua))
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 레이어가 화면의 %.0f%%를 덮습니다 (메뉴면 정상).", g_hl_share * 100.0);
+        else ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 화면과 %.0f%%가 다릅니다 (메뉴면 정상).", g_hl_share * 100.0);
+        ImGui::TextDisabled("DLSS 5는 HUD를 뺀 화면에 적용됩니다.");
+        // THE HUD REGION IN TILES: no switch of its own any more (2026-12-09), one line while it is followed
+        if (g_hl_tiles && g_tile_state == 2)
+            ImGui::TextDisabled("HUD가 있는 부분만 받는 중: %u / %u칸, %.1f MB (전체 %.1f MB)", g_tile_act, g_tile_total,
+                                g_tile_bytes / 1048576.0, g_tile_whole / 1048576.0);
+        {   // A GAME THAT IS NOT ON THE LIST (2026-12-09: one switch for the two ways). THE UI LAYER, FOUND BY ITSELF is the
+            // add-on's (from the next start); THE HUD, FOUND BY WHAT STAYS ON THE SCREEN is this program's (at once) and
+            // stands back while the game's own HUD-less frame or layer is in use.
+            bool hf = g_hud_find || g_ui_auto;
+            if (ImGui::Checkbox("[실험적 기능] 지원 목록에 없는 게임에서 HUD 찾기", &hf))
             {
-                g_ui_auto = ua;
-                SendSetting(MGPU_LINK_SET_UI_AUTO, ua ? 1 : 0);
+                g_hud_find = hf;
+                g_ui_auto = hf;
+                SendSetting(MGPU_LINK_SET_UI_AUTO, hf ? 1 : 0);
+                CamSave(g_cam_enable);
             }
-            ImGui::TextDisabled("실험적 기능입니다. 지원 방법이 따로 없는 게임에서 HUD를 별도 레이어에 그리는 경우 자동으로 찾아 프레임 생성에 넘깁니다.");
-            ImGui::TextDisabled("붉은사막과 사이버펑크 2077은 이 기능 없이도 지원됩니다. 화면이 끊기거나 HUD 주변이 이상하면 끄세요.");
-            // the 2 pixels around the HUD (2026-12-06): off unless switched on - seen needed in Cyberpunk 2077 only
-            bool us = g_ui_shadow;
-            if (ImGui::Checkbox("HUD 주변 그림자까지 포함 (HUD 레이어 방식)", &us)) { g_ui_shadow = us; CamSave(g_cam_enable); }
-            ImGui::TextDisabled("조준선이나 HUD 옆에 어두운 줄이 끌려 다니는 게임에서만 켜세요. HUD 주변 2픽셀까지 HUD로 넘깁니다. 바로 적용됩니다.");
-            ImGui::TextDisabled("사이버펑크 2077과 자동 감지로 찾은 게임에 적용됩니다. 붉은사막은 해당 없음.");
+            if (!hf) ImGui::TextDisabled("꺼짐. HUD 레이어를 찾아보고(다음 실행부터), 없으면 화면에 그대로 있는 부분을 HUD로 봅니다.");
+            else if (g_find_state == 2) ImGui::TextDisabled("사용 중 (화면 분석). 찾은 HUD %.1f%%, 넘긴 프레임 %llu", g_find_share * 100.0, g_find_used_n);
+            else if (g_find_state == 3) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 찾은 부분이 화면의 %.0f%%입니다.", g_find_share * 100.0);
+            else if (g_find_state == 4) ImGui::TextDisabled("게임에서 HUD를 받고 있어 화면 분석은 쉽니다.");
+            else if (g_find_state == 5) ImGui::TextDisabled("이 화면 형식에서는 화면 분석을 쓸 수 없습니다.");
+            else if (g_find_state == 6) ImGui::TextDisabled("DLSS 5를 이 카드에서 실행하는 동안에는 화면 분석을 쓰지 않습니다.");
+            else if (g_find_state == 1) ImGui::TextDisabled("찾는 중: 카메라를 움직이면 찾기 시작합니다. (살펴본 프레임 %llu)", g_find_judged_n);
+            else ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "화면 분석을 준비하지 못했습니다. mgpu_host.log를 확인하세요.");
+            ImGui::TextDisabled("붉은사막, 사이버펑크 2077에는 필요 없습니다. HUD가 깜빡이거나 화면이 이상하면 끄세요.");
         }
         bool nr = g_nr;
         if (ImGui::Checkbox("게임 전용 RenoDX 애드온의 DLSS 5를 이 카드에서 실행", &nr)) { g_nr = nr; CamSave(g_cam_enable); }
         if (g_nr_state < 0) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "이 화면 형식에서는 쓸 수 없습니다 (mgpu_host.log 참고).");
         else
         {
-            ImGui::TextDisabled("애드온의 Hook Point: Before Upscaler(게임 렌더 해상도), After Upscaler, After Tone Map(둘 다 화면 해상도).");
-            ImGui::TextDisabled("RenoDX DLSS(다른 방식의 애드온)를 쓸 때는 꺼 두세요.");
+            ImGui::TextDisabled("Hook Point 세 가지(Before Upscaler, After Upscaler, After Tone Map)를 지원합니다.");
+            ImGui::TextDisabled("RenoDX DLSS 애드온을 쓸 때는 꺼 두세요.");
             if (g_nr)
             {
                 bool tm = g_tm;
                 if (ImGui::Checkbox("완성된 HDR 화면도 넘겨주기 (Hook Point: After Tone Map용)", &tm)) { g_tm = tm; CamSave(g_cam_enable); }
                 if (g_tm_state == 2) ImGui::TextDisabled("After Tone Map: 준비됨");
                 else if (g_tm_state == 1)
-                    ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.23f, 1.0f), "After Tone Map: 준비 중, 처음 한 번만 (약 1분. %u백만 번 시도, 평균 4295백만 번)", g_tm_tried_m);
-                else if (g_tm_state == 3) ImGui::TextDisabled("After Tone Map: HDR에서만 됩니다 (지금 화면은 SDR).");
-                else if (g_tm_state == 0) ImGui::TextDisabled("After Tone Map: 이 스위치를 켜면 준비합니다 (처음 한 번, 약 1분).");
+                    ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.23f, 1.0f), "After Tone Map: 준비 중, 처음 한 번만 (약 1분, %u백만 번 시도)", g_tm_tried_m);
+                else if (g_tm_state == 3) ImGui::TextDisabled("After Tone Map: HDR에서만 됩니다.");
+                else if (g_tm_state == 0) ImGui::TextDisabled("After Tone Map: 켜면 준비합니다 (약 1분).");
                 else ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "After Tone Map: 쓸 수 없습니다 (mgpu_host.log 참고).");
                 static bool white_drag = false;
                 static int white = 200;
@@ -1451,13 +1495,13 @@ void DrawLinkTab(reshade::api::effect_runtime *)
                 white_drag = ImGui::IsItemActive();
                 if (white >= 40 && white <= 1000) g_nr_white = white;
                 if (ImGui::IsItemDeactivatedAfterEdit()) CamSave(g_cam_enable);
-                ImGui::TextDisabled("게임 HDR 설정의 흰색 밝기에 맞추세요. 너무 낮으면 DLSS 5가 장면을 너무 밝게, 너무 높으면 너무 어둡게 봅니다.");
+                ImGui::TextDisabled("게임 HDR 설정의 흰색 밝기에 맞추세요. After Tone Map에서는 쓰이지 않습니다.");
             }
         }
     }
 
     if (h->own_dlss5 != 0)   // only with OwnDlss5=1 typed into mgpu.ini
-        ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.23f, 1.0f), "mgpu.ini에 OwnDlss5=1이 설정돼 있습니다. 게임 쪽 애드온도 자체 DLSS 5를 실행합니다.");
+        ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.23f, 1.0f), "mgpu.ini에 OwnDlss5=1: 게임 쪽 애드온도 DLSS 5를 실행합니다.");
 
     ImGui::SeparatorText("화면 표시 (OSD)");
     const unsigned f = h->osd_flags;
@@ -1491,7 +1535,7 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             g_ptr_restore = pr;
             SendSetting(MGPU_LINK_SET_PTR_RESTORE, pr ? 1 : 0);
         }
-        ImGui::TextDisabled("게임을 시작할 때 포인터가 혼자 왼쪽 위로 가는 경우 되돌립니다. 직접 움직인 것은 건드리지 않습니다. 바로 적용됩니다.");
+        ImGui::TextDisabled("직접 움직인 것은 건드리지 않습니다.");
     }
 }
 
@@ -1550,12 +1594,22 @@ struct Stat
 bool g_nr = false;               // the panel's switch
 bool g_menu_fg = true;           // the panel's switch (HostMenuFg): see A MENU: FRAMES WITHOUT THE GAME'S VECTORS
 bool g_hl_enable = true;         // the panel's switch (HostHudLess): see THE HUD-LESS FRAME
-bool g_ui_shadow = false;        // the panel's switch (HostUiShadow): the UI layer takes in the 2 pixels around the HUD (its drop shadow)
+bool g_ui_shadow = true;         // the UI layer takes in the 2 pixels around the HUD (its drop shadow); HostUiExact=1 in the file: not
 bool g_ui_auto = false;          // the panel's switch (LinkUiAuto, the add-on's key): THE UI LAYER, FOUND BY ITSELF (experimental)
-// THE HUD REGION IN TILES (2026-12-07; host_link_proto.h says what it is): the panel's switch (HostHudTiles, off unless
+// THE HUD REGION IN TILES (2026-12-07; host_link_proto.h says what it is): on with the HUD switch since 2026-12-09
+// (HostHudWhole=1 in the file turns it off); before that the panel's switch (HostHudTiles, off unless
 // switched on: experimental), and for the panel: tiles that hold HUD / all tiles, the bytes the add-on's newest frame
 // carried, and 0 off, 1 waiting for a measurement, 2 followed by the add-on, 3 this frame size has too many tiles.
-bool g_hl_tiles = false;
+bool g_hl_tiles = true;
+// THE HUD, FOUND BY WHAT STAYS ON THE SCREEN (2026-12-09; see struct HudFind): the panel's switch (HostHudFind, off
+// unless switched on: experimental, at once), the test key, and for the panel: 0 not set up, 1 looking, 2 in use,
+// 3 not used (too much of the picture), 4 the game's own HUD-less frame or HUD layer is in use instead, 5 not for this
+// picture format, 6 not while the relay's DLSS 5 makes the frame.
+bool g_hud_find = false;
+int g_hud_find_show = 0;
+int g_find_state = 0;
+double g_find_share = -1.0;
+unsigned long long g_find_used_n = 0, g_find_judged_n = 0;
 // SDR GAME, HDR OUT (2026-12-08): the panel's switch (HostSdrHdr, from the next start), its one slider (at once:
 // HostSdrHdrLevel 0..100, as Game Bar's intensity; the bright end's limit is what the display says its peak is,
 // 1000 at most, 600 if it says none), the state for
@@ -1602,9 +1656,16 @@ int ReadSdrWhite()
 DWORD WINAPI SdrWhiteThread(void *)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Every 2 s while the panel is open (the user may be moving Windows' slider and looking at the result), every 30 s
+    // otherwise (2026-12-09: asking Windows for its display set-up every 2 s for a whole session is more than is needed).
+    ULONGLONG last = GetTickCount64();
     for (;;)
     {
         Sleep(2000);
+        const ULONGLONG now = GetTickCount64();
+        const bool panel = now - static_cast<ULONGLONG>(g_stat_seen) < 3000ull;
+        if (!panel && now - last < 30000ull) continue;
+        last = now;
         const int n = ReadSdrWhite();
         if (n > 0) InterlockedExchange(&g_sdrhdr_win_white, n);
     }
@@ -2193,7 +2254,7 @@ struct Hl
         D3D12_RESOURCE_BARRIER b0[] = { Transition(h_k, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                                         Transition(uio.get(), kRd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) };
         list->ResourceBarrier(2, b0);
-        run(list, k, g_ui_shadow ? 3u : 2u);   // 3: with the 2 pixels around the HUD (the panel)
+        run(list, k, g_ui_shadow ? 3u : 2u);   // 3: with the 2 pixels around the HUD (always, unless HostUiExact=1)
         D3D12_RESOURCE_BARRIER b1[] = { Transition(uio.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd),
                                         Transition(cnt.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE) };
         list->ResourceBarrier(2, b1);
@@ -2607,6 +2668,325 @@ struct SdrHdr
     }
 };
 
+// THE HUD, FOUND BY WHAT STAYS ON THE SCREEN (2026-12-09). A game that draws its HUD straight onto the picture
+// (Wuthering Waves) has neither a picture without it nor a layer of it: frame generation moves the HUD with the scene
+// behind it. What the game does give is its vectors, and a HUD is the one thing on the picture that does NOT go where
+// they say: with the camera turning, a HUD pixel is the same as the frame before at the SAME place, and differs from
+// the frame before at the place its vector points to. The scene is the other way round. (The test itself - a vector is
+// believed by what the picture shows when moved by it - is how Veyra, GPL-3.0, sorts its estimated vectors; nothing of
+// its code is here, and the use is another: the game's vectors are right, the pixels they do not explain are sought.)
+//   detect (every fresh frame with the game's vectors, at half size): the frame's luma is kept. A pixel that changed
+//     where it is loses half its mark (a HUD pixel does not change); else, where the vector is 4 pixels or more,
+//     "same here, different there" raises the mark by a tenth, and anything else (flat, unexplained) lets it sink very
+//     slowly. Both directions of the vector are tried, so its sign does not matter. Marks of 0.6 and more are counted.
+//   compose (the frames it is told on): UI colour and alpha as the game's own HUD layer gives them (see THE UI LAYER):
+//     the frame's own colour and alpha 1 where a mark within one half-size pixel is 0.6 or more.
+// Told only while the marks cover under 30 % of the picture and more than nothing, never while the game's own HUD-less
+// frame or layer is in use, and not while the relay's DLSS 5 makes the frame (its HUD pixels are not this frame's).
+// With SDR GAME, HDR OUT the colour is taken from the HDR10 frame, so the two go together.
+const char kFindA[] = R"(
+Texture2D<float4> gCol : register(t0);
+Texture2D<float2> gMv : register(t1);
+Texture2D<float> gPrev : register(t2);
+RWTexture2D<float> gCur : register(u0);
+RWTexture2D<float> gConf : register(u1);
+RWByteAddressBuffer gCnt : register(u2);
+SamplerState gLin : register(s0);
+cbuffer params : register(b0) { uint w; uint h; uint hw; uint hh; float sx; float sy; uint flags; float thr; };
+groupshared uint gs;
+float luma(uint2 p)
+{
+    return dot(saturate(gCol.Load(int3(p, 0)).rgb), float3(0.299, 0.587, 0.114));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0u) gs = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < hw && id.y < hh)
+    {
+        uint2 p = id.xy * 2u;
+        uint2 q = min(p + uint2(1u, 1u), uint2(w - 1u, h - 1u));
+        float l = 0.25 * (luma(p) + luma(uint2(q.x, p.y)) + luma(uint2(p.x, q.y)) + luma(q));
+        gCur[id.xy] = l;
+        float c = (flags & 4u) != 0u ? 0.0 : gConf[id.xy];   // 4: the first time, the marks start at nothing
+        if ((flags & 2u) != 0u)
+        {   // 2: the vectors lead from the frame whose luma is in gPrev
+            float2 uv = (float2(id.xy) + 0.5) / float2(hw, hh);
+            float2 mv = gMv.SampleLevel(gLin, uv, 0.0).xy * float2(sx, sy);   // as a fraction of the picture
+            float2 px = abs(mv) * float2(w, h);
+            float ds = abs(l - gPrev.Load(int3(id.xy, 0)));
+            // 2026-12-09, the first run (Wuthering Waves): parts of the player's character were marked. It stands in the
+            // middle of the picture while the camera goes round it, so for a few frames it too is "the same here though
+            // the vector says it moved" - a quarter a frame made a mark of that in three frames, and the mark then
+            // sank by a 250th a frame. What tells it from a HUD: sooner or later it CHANGES where it is, and a HUD
+            // pixel never does. So a pixel that changed in place loses half at once, whatever its vector says (also
+            // with the camera still), and a mark takes six frames of standing still to be made, not three.
+            if (ds > 0.03) c = max(c - 0.5, 0.0);
+            else if (max(px.x, px.y) >= 4.0)
+            {
+                float2 ua = uv + mv, ub = uv - mv;
+                float da = (all(ua > 0.0) && all(ua < 1.0)) ? abs(l - gPrev.SampleLevel(gLin, ua, 0.0)) : 1.0;
+                float db = (all(ub > 0.0) && all(ub < 1.0)) ? abs(l - gPrev.SampleLevel(gLin, ub, 0.0)) : 1.0;
+                float dw = min(da, db);
+                if (ds < 0.008 && dw > 0.03) c = min(c + 0.1, 1.0);
+                else c = max(c - 0.004, 0.0);
+            }
+        }
+        gConf[id.xy] = c;
+        if (c >= thr) InterlockedAdd(gs, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u && gs != 0u) gCnt.InterlockedAdd(0, gs);
+}
+)";
+const char kFindB[] = R"(
+Texture2D<float4> gCol : register(t0);
+RWTexture2D<float4> gUi : register(u0);
+RWTexture2D<float> gConf : register(u1);
+cbuffer params : register(b0) { uint w; uint h; uint hw; uint hh; float sx; float sy; uint flags; float thr; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= w || id.y >= h) return;
+    int2 hp = int2(id.xy >> 1);
+    float m = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    [unroll] for (int dx = -1; dx <= 1; ++dx)
+    {
+        int2 t = clamp(hp + int2(dx, dy), int2(0, 0), int2(int(hw) - 1, int(hh) - 1));
+        m = max(m, gConf[uint2(t)]);
+    }
+    float a = m >= thr ? 1.0 : 0.0;
+    float3 c = gCol.Load(int3(id.xy, 0)).rgb;
+    if ((flags & 16u) != 0u)
+    {   // 16: a test (HostHudFindShow) - the picture itself with the found HUD tinted magenta; sx = how bright
+        gUi[id.xy] = float4(lerp(c, float3(sx, 0.0, sx), a * 0.6), 1.0);
+        return;
+    }
+    gUi[id.xy] = float4(c * a, a);
+}
+)";
+struct HudFind
+{
+    bool ok = false;
+    Ptr<ID3D12Resource> lum[2];              // the frame's luma at half size: this frame's and the one before (they swap)
+    Ptr<ID3D12Resource> conf;                // the marks (R32_FLOAT: read and written in place)
+    Ptr<ID3D12Resource> uio;                 // UI colour and alpha for frame generation (R16G16B16A16_UNORM, the frame's size)
+    Ptr<ID3D12Resource> show;                // a test (HostHudFindShow): the picture with the found HUD tinted, for the back buffer
+    Ptr<ID3D12Resource> cnt, zero, rb;       // the count of marked pixels, a zero to put it back, and where it is read
+    Ptr<ID3D12DescriptorHeap> heap;          // 0..3 the frames | 4 the vectors | 5,6 lum (read) | 7,8 lum (written) | 9 conf | 10 cnt | 11 uio | 12 the HDR10 frame | 13 show
+    Ptr<ID3D12RootSignature> signature;
+    Ptr<ID3D12PipelineState> pso_a, pso_b;
+    UINT step = 0, w = 0, h = 0, hw = 0, hh = 0, flip = 0;
+    bool have_prev = false, measured = false, first = true;
+    const D3D12_RESOURCE_STATES kRd = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    const float kThr = 0.6f;
+    D3D12_CPU_DESCRIPTOR_HANDLE at(UINT i) const
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE c = heap->GetCPUDescriptorHandleForHeapStart();
+        c.ptr += static_cast<SIZE_T>(i) * step;
+        return c;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE gat(UINT i) const
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE g = heap->GetGPUDescriptorHandleForHeapStart();
+        g.ptr += static_cast<UINT64>(i) * step;
+        return g;
+    }
+    bool compile(ID3D12Device *device, const char *text, size_t bytes, const char *name, ID3D12PipelineState **out)
+    {
+        Ptr<ID3DBlob> code, cerr;
+        if (FAILED(D3DCompile(text, bytes, name, nullptr, nullptr, "main", "cs_5_0", 0, 0, code.put(), cerr.put())))
+        {
+            if (cerr.get() != nullptr) Log("the HUD found by what stays on the screen: shader %s did not compile: %.400s", name, static_cast<const char *>(cerr->GetBufferPointer()));
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = signature.get();
+        pd.CS.pShaderBytecode = code->GetBufferPointer(); pd.CS.BytecodeLength = code->GetBufferSize();
+        return SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(out)));
+    }
+    // `motion`: this program's own copy of the game's vectors (readable between frames). `hdr_out`: SDR GAME, HDR OUT's
+    // frame, or null.
+    // show_fmt: the back buffer's format when the test picture is wanted (R10G10B10A2 or R8G8B8A8), else UNKNOWN.
+    bool init(ID3D12Device *device, UINT fw, UINT fh, UINT ring, ID3D12Resource *const *frames, ID3D12Resource *motion, ID3D12Resource *hdr_out,
+              DXGI_FORMAT show_fmt)
+    {
+        if (motion == nullptr || fw < 16u || fh < 16u) return false;
+        w = fw; h = fh; hw = (fw + 1u) / 2u; hh = (fh + 1u) / 2u;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = hw; td.Height = hh; td.DepthOrArraySize = 1; td.MipLevels = 1; td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        td.Format = DXGI_FORMAT_R16_FLOAT;
+        for (int i = 0; i < 2; ++i)
+        {
+            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, kRd, nullptr, IID_PPV_ARGS(lum[i].put())))) return false;
+            lum[i]->SetName(L"mgpu_host: the frame's luma at half size (the HUD found by what stays)");
+        }
+        td.Format = DXGI_FORMAT_R32_FLOAT;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(conf.put())))) return false;
+        conf->SetName(L"mgpu_host: the marks of what stays on the screen");
+        td.Width = w; td.Height = h; td.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, kRd, nullptr, IID_PPV_ARGS(uio.put())))) return false;
+        uio->SetName(L"mgpu_host: the found HUD (colour and alpha)");
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 16; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(cnt.put())))) return false;
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_HEAP_PROPERTIES up = {};
+        up.Type = D3D12_HEAP_TYPE_UPLOAD;
+        if (FAILED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(zero.put())))) return false;
+        void *zp = nullptr;
+        if (FAILED(zero->Map(0, nullptr, &zp)) || zp == nullptr) return false;
+        memset(zp, 0, 16);
+        zero->Unmap(0, nullptr);
+        D3D12_HEAP_PROPERTIES rbh = {};
+        rbh.Type = D3D12_HEAP_TYPE_READBACK;
+        if (FAILED(device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.put())))) return false;
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 14; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(heap.put())))) return false;
+        step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (show_fmt == DXGI_FORMAT_R10G10B10A2_UNORM || show_fmt == DXGI_FORMAT_R8G8B8A8_UNORM)
+        {   // the test picture: not a reason to fail when it cannot be made
+            td.Format = show_fmt;
+            if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(show.put()))))
+            {
+                show->SetName(L"mgpu_host: the picture with the found HUD tinted (a test)");
+                device->CreateUnorderedAccessView(show.get(), nullptr, nullptr, at(13));
+            }
+        }
+        for (UINT k = 0; k < 4u; ++k) device->CreateShaderResourceView(frames[k < ring ? k : 0u], nullptr, at(k));
+        device->CreateShaderResourceView(motion, nullptr, at(4));
+        for (UINT i = 0; i < 2u; ++i)
+        {
+            device->CreateShaderResourceView(lum[i].get(), nullptr, at(5u + i));
+            device->CreateUnorderedAccessView(lum[i].get(), nullptr, nullptr, at(7u + i));
+        }
+        device->CreateUnorderedAccessView(conf.get(), nullptr, nullptr, at(9));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC cd = {};
+        cd.Format = DXGI_FORMAT_R32_TYPELESS; cd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        cd.Buffer.NumElements = 4u; cd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device->CreateUnorderedAccessView(cnt.get(), nullptr, &cd, at(10));
+        device->CreateUnorderedAccessView(uio.get(), nullptr, nullptr, at(11));
+        D3D12_SHADER_RESOURCE_VIEW_DESC nd = {};   // null: a view of nothing
+        nd.Format = DXGI_FORMAT_R10G10B10A2_UNORM; nd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; nd.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(hdr_out, hdr_out != nullptr ? nullptr : &nd, at(12));
+        D3D12_DESCRIPTOR_RANGE r[6] = {};
+        for (UINT i = 0; i < 6u; ++i)
+        {
+            r[i].RangeType = i < 3u ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            r[i].NumDescriptors = 1; r[i].BaseShaderRegister = i < 3u ? i : i - 3u;
+        }
+        D3D12_ROOT_PARAMETER root[7] = {};
+        for (UINT i = 0; i < 6u; ++i)
+        {
+            root[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            root[i].DescriptorTable.NumDescriptorRanges = 1;
+            root[i].DescriptorTable.pDescriptorRanges = &r[i];
+        }
+        root[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        root[6].Constants.Num32BitValues = 8;
+        D3D12_STATIC_SAMPLER_DESC ss = {};
+        ss.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        ss.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        ss.MaxLOD = D3D12_FLOAT32_MAX;
+        ss.ShaderRegister = 0; ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rd = {};
+        rd.NumParameters = 7; rd.pParameters = root;
+        rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
+        Ptr<ID3DBlob> blob, errors;
+        if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()))) return false;
+        if (FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(signature.put())))) return false;
+        if (!compile(device, kFindA, sizeof(kFindA) - 1, "hudfind_detect", pso_a.put())) return false;
+        if (!compile(device, kFindB, sizeof(kFindB) - 1, "hudfind_compose", pso_b.put())) return false;
+        ok = true;
+        return true;
+    }
+    void bind(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pso, UINT src, UINT prev, UINT out, float sx, float sy, UINT flags)
+    {
+        ID3D12DescriptorHeap *heaps[] = { heap.get() };
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(signature.get());
+        list->SetPipelineState(pso);
+        list->SetComputeRootDescriptorTable(0, gat(src));
+        list->SetComputeRootDescriptorTable(1, gat(4));
+        list->SetComputeRootDescriptorTable(2, gat(prev));
+        list->SetComputeRootDescriptorTable(3, gat(out));
+        list->SetComputeRootDescriptorTable(4, gat(9));
+        list->SetComputeRootDescriptorTable(5, gat(10));
+        UINT constants[8] = { w, h, hw, hh, 0u, 0u, flags, 0u };
+        memcpy(&constants[4], &sx, sizeof sx);
+        memcpy(&constants[5], &sy, sizeof sy);
+        memcpy(&constants[7], &kThr, sizeof kThr);
+        list->SetComputeRoot32BitConstants(6, 8, constants, 0);
+    }
+    // The share of the picture the marks covered when detect last ran (its frame is finished); -1 = none yet.
+    double share()
+    {
+        if (!measured) return -1.0;
+        void *p = nullptr;
+        D3D12_RANGE r = { 0, 4 };
+        if (FAILED(rb->Map(0, &r, &p)) || p == nullptr) return -1.0;
+        unsigned n = 0;
+        memcpy(&n, p, 4);
+        D3D12_RANGE none = { 0, 0 };
+        rb->Unmap(0, &none);
+        return static_cast<double>(n) / (static_cast<double>(hw) * static_cast<double>(hh));
+    }
+    // detect: set k's frame (readable) and this program's vectors (readable). sx, sy: a vector times these is a
+    // fraction of the picture. judge: the vectors lead from the frame detect saw last.
+    void detect(ID3D12GraphicsCommandList *list, UINT k, float sx, float sy, bool judge)
+    {
+        const UINT cur = flip, prev = flip ^ 1u;
+        const D3D12_RESOURCE_BARRIER b0 = Transition(lum[cur].get(), kRd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b0);
+        bind(list, pso_a.get(), k, 5u + prev, 7u + cur, sx, sy, (judge && have_prev ? 2u : 0u) | (first ? 4u : 0u));
+        list->Dispatch((hw + 7) / 8, (hh + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER b1[3] = { Transition(lum[cur].get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd),
+                                         Transition(cnt.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE), {} };
+        b1[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // the marks are read by compose after this
+        b1[2].UAV.pResource = conf.get();
+        list->ResourceBarrier(3, b1);
+        list->CopyBufferRegion(rb.get(), 0, cnt.get(), 0, 4);
+        const D3D12_RESOURCE_BARRIER b2 = Transition(cnt.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &b2);
+        list->CopyBufferRegion(cnt.get(), 0, zero.get(), 0, 4);
+        const D3D12_RESOURCE_BARRIER b3 = Transition(cnt.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b3);
+        flip ^= 1u; have_prev = true; measured = true; first = false;
+    }
+    // compose: `uio` from the marks and the colour of heap entry src (a frame 0..3, or 12 the HDR10 frame; readable).
+    void compose(ID3D12GraphicsCommandList *list, UINT src)
+    {
+        const D3D12_RESOURCE_BARRIER b0 = Transition(uio.get(), kRd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b0);
+        bind(list, pso_b.get(), src, 5u, 11u, 0.0f, 0.0f, 0u);
+        list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        const D3D12_RESOURCE_BARRIER b1 = Transition(uio.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd);
+        list->ResourceBarrier(1, &b1);
+    }
+    // A test (HostHudFindShow): `show` = the same colour with the found HUD tinted (level: the tint's brightness in the
+    // picture's own terms); it rests as a copy's source, for the back buffer.
+    void compose_show(ID3D12GraphicsCommandList *list, UINT src, float level)
+    {
+        const D3D12_RESOURCE_BARRIER b0 = Transition(show.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b0);
+        bind(list, pso_b.get(), src, 5u, 13u, level, 0.0f, 16u);
+        list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        const D3D12_RESOURCE_BARRIER b1 = Transition(show.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &b1);
+    }
+};
 struct Osd
 {
     static const UINT W = 768, H = 160;
@@ -3350,6 +3730,41 @@ int main(int argc, char **argv)
         if (!sdrhdr.attach(device.get(), color_fmt, width, height, ring, sframes, g_nr_state == 1 ? nr.fin.get() : nullptr))
             Fail("SDR game, HDR out: its texture could not be made (HostSdrHdr=0 in mgpu.ini turns it off)");
     }
+    // see THE HUD, FOUND BY WHAT STAYS ON THE SCREEN. Its textures (some 80 MiB at 4K) and its two shaders are made when
+    // the switch is on - at the start, or at the frame it is switched on in the panel (2026-12-09: they were made at
+    // every start, switch or no switch).
+    HudFind find;
+    unsigned long long find_fresh = 0, find_last = 0;   // fresh frames counted, and the one detect ran on last
+    bool find_can = false, find_tried = false;
+    if (!fg_inputs || motion.get() == nullptr)
+        Log("the HUD found by what stays on the screen: not possible (no vectors for frame generation this session)");
+    else if (color_fmt != DXGI_FORMAT_R10G10B10A2_UNORM && color_fmt != DXGI_FORMAT_R8G8B8A8_UNORM && color_fmt != DXGI_FORMAT_B8G8R8A8_UNORM)
+    {
+        g_find_state = 5;
+        Log("the HUD found by what stays on the screen: not for this picture format (%u)", hdr->color_fmt);
+    }
+    else find_can = true;
+    const auto find_setup = [&]()
+    {
+        find_tried = true;
+        ID3D12Resource *fframes[4] = { s_col[0].get(), s_col[1].get(), s_col[2].get(), s_col[3].get() };
+        const DXGI_FORMAT show_fmt = g_hud_find_show == 0 ? DXGI_FORMAT_UNKNOWN : (sdrhdr.on ? DXGI_FORMAT_R10G10B10A2_UNORM : color_fmt);
+        if (find.init(device.get(), hdr->width, hdr->height, ring, fframes, motion.get(), sdrhdr.on ? sdrhdr.out.get() : nullptr, show_fmt))
+        {
+            g_find_state = 1;
+            if (g_hl_tag_w == 0u) { g_hl_tag_w = hdr->width; g_hl_tag_h = hdr->height; }
+            Log("the HUD found by what stays on the screen: ready (marks at %ux%u)%s", find.hw, find.hh,
+                g_hud_find_show == 0 ? "" : (find.show.get() != nullptr ? " | TEST: the found HUD is tinted magenta on the picture (HostHudFindShow)"
+                                                                          : " | TEST asked for (HostHudFindShow) but not possible with this picture format"));
+        }
+        else
+        {
+            g_find_state = 0;
+            Log("the HUD found by what stays on the screen: could NOT be set up here");
+        }
+    };
+    if (find_can && g_hud_find) find_setup();
+    else if (find_can) Log("the HUD found by what stays on the screen: switched off in the panel (HostHudFind); set up when it is switched on");
     Osd osd;
     // Set up when a switch is on - now or later, the panel changes them while playing.
     const auto osd_start = [&] {
@@ -3407,6 +3822,8 @@ int main(int argc, char **argv)
     int front = 0;   // 0 nothing, 1 the game, 2 this program, 3 another program
     char front_class[64] = "";
     bool front_popup = false;     // the window in front is one of the game's own that is not its picture (see below)
+    HWND ghost_fg = nullptr;      // see ANOTHER PROGRAM IN FRONT THAT IS NOT TO BE SEEN: the one last taken as nobody
+    unsigned ghost_lines = 0;
     long long t_find = 0;         // when the game's picture window was last looked for
     const DWORD self_pid = GetCurrentProcessId();
     // Frames that reach the display: the native swap chain's present count (Streamline's proxy hands the question
@@ -3668,6 +4085,39 @@ int main(int argc, char **argv)
             DWORD fpid = 0;
             if (fg != nullptr) GetWindowThreadProcessId(fg, &fpid);
             front = fg == nullptr ? 0 : (fpid == game_pid ? 1 : (fpid == self_pid ? 2 : 3));
+            // ANOTHER PROGRAM IN FRONT THAT IS NOT TO BE SEEN (2026-12-09, Wuthering Waves: after its log-in page - a
+            // window of another process, class Chrome_WidgetWin_1 - was gone, this window stayed out of the way until
+            // the user clicked the game; the log: "in front: another program" for 25 s more, with the game's own window
+            // under the pointer in the middle of the screen). The page's window stays the FOREGROUND window after it
+            // is hidden; nothing is in front of the game then. Such a window is nobody in front: this window comes back.
+            // The game is asked to take the focus as well (once; Windows may refuse that to a program that is not in
+            // front itself - then the first click on the picture does it, as before).
+            if (front == 3)
+            {
+                int why = 0;
+                if (!WindowSeen(fg, screen, &why))
+                {
+                    front = 0;
+                    if (fg != ghost_fg)
+                    {
+                        ghost_fg = fg;
+                        char cls[64] = "";
+                        GetClassNameA(fg, cls, sizeof cls);
+                        if (game_window == nullptr || !IsWindow(game_window)) game_window = FindGameWindow(game_pid);
+                        const BOOL took = game_window != nullptr ? SetForegroundWindow(game_window) : FALSE;
+                        if (ghost_lines < 20u)
+                        {
+                            ++ghost_lines;
+                            Log("in front: a window of another program that is not to be seen (class %s: %s) - taken as nobody in front, this "
+                                "window stays; the game asked to take the focus: %s", cls,
+                                why == 1 ? "not visible" : (why == 2 ? "minimised" : (why == 3 ? "no size" : (why == 4 ? "not on this display" : "cloaked"))),
+                                took ? "done" : "Windows did not allow it (a click on the picture does it)");
+                        }
+                    }
+                }
+                else ghost_fg = nullptr;
+            }
+            else if (front != 0) ghost_fg = nullptr;
             // A WINDOW OF THE GAME'S OWN THAT IS NOT ITS PICTURE (2026-12-06, Wuthering Waves: the log-in box did not
             // show; with Alt+Tab it did). The box is a window of its own (class #32770, a dialog) in the game's process.
             // "The game is in front" kept this window on top, over the box. Such a window is treated as another program
@@ -3793,6 +4243,8 @@ int main(int argc, char **argv)
             // The panel's switch (HostMenuFg) turns it off.
             const bool has_in = (meta.flags & (MGPU_LINK_HAS_DEPTH | MGPU_LINK_HAS_MVEC)) == (MGPU_LINK_HAS_DEPTH | MGPU_LINK_HAS_MVEC);
             if (fresh) { if (has_in) noin_run = 0u; else if (noin_run < 1000000u) ++noin_run; }
+            if (fresh) ++find_fresh;
+            if (find_can && !find_tried && g_hud_find) find_setup();   // switched on in the panel just now
             const bool still = fg_ok && !has_in && g_menu_fg && noin_run >= 3u;
             if (fresh && still != still_was)
             {
@@ -3817,6 +4269,7 @@ int main(int argc, char **argv)
             bool tm_shown = false;   // see AFTER TONE MAP: and pq and pqb are part of it
             bool hl_now = false, hl_in = false;   // see THE HUD-LESS FRAME: used this frame / h<k> made readable
             bool ui_now = false;                  // THE UI LAYER: the HUD layer goes to frame generation this frame
+            bool find_now = false;                // THE HUD, FOUND BY WHAT STAYS ON THE SCREEN: it is told this frame
             tm.poll(device.get());
             const D3D12_RESOURCE_BARRIER col_in = Transition(s_col[k].get(), D3D12_RESOURCE_STATE_COMMON, kColRead);
             list->ResourceBarrier(1, &col_in);
@@ -4057,6 +4510,27 @@ int main(int argc, char **argv)
                 const bool reset_now = fresh && (still_reset || (has_in && (meta.reset || ext_new || span_cut)));
                 params->Set(NVSDK_NGX_Parameter_Reset, reset_now ? 1 : 0);
                 if (reset_now) ++resets;
+                if (find.ok && g_hud_find && fresh && has_in)
+                {   // THE HUD, FOUND BY WHAT STAYS ON THE SCREEN: this frame is looked at, and what was found so far is told.
+                    // Not looked at while its result would not be used (2026-12-09: it was, every frame): the game's own
+                    // HUD-less frame or layer is in use, or the relay's DLSS 5 makes the frame. The marks stay as they
+                    // are; the first frame after such a stretch is not judged (find_last).
+                    if (hl_now || ui_now) g_find_state = 4;
+                    else if (nr_now) g_find_state = 6;
+                    else
+                    {
+                        const double fs = find.share();
+                        if (fs >= 0.0) g_find_share = fs;
+                        // judged only when the vectors lead from the very frame detect saw last: no frame left out, no cut
+                        const bool judge = find.have_prev && find_last + 1ull == find_fresh && !reset_now && span_k == 1.0f;
+                        find.detect(list.get(), k, sx / static_cast<float>(fw), sy / static_cast<float>(fh), judge);
+                        find_last = find_fresh;
+                        if (judge) ++g_find_judged_n;
+                        if (fs >= 0.30) g_find_state = 3;
+                        else if (fs > 0.0002) { find_now = true; g_find_state = 2; ++g_find_used_n; }
+                        else g_find_state = 1;
+                    }
+                }
                 // The game's camera for this frame, if it leads from the frame this program showed before it (see
                 // CamSetConstants): the add-on that turns this call into frame generation inputs calls Streamline's
                 // slSetConstants from inside it, on this thread.
@@ -4077,6 +4551,13 @@ int main(int argc, char **argv)
                 g_hl_tag_type = ui_now ? 23u : 2u;
                 g_hl_tag_fmt = ui_now ? static_cast<unsigned>(DXGI_FORMAT_R16G16B16A16_UNORM) : hdr->color_fmt;
                 g_hl_tag_on = (hl_now || ui_now) ? 1 : 0;   // see THE HUD-LESS FRAME / THE UI LAYER: the add-on's tags get one more
+                if (find_now)
+                {   // THE HUD, FOUND BY WHAT STAYS ON THE SCREEN: UI colour and alpha, made at the frame's end (compose)
+                    g_hl_tag_res = find.uio.get();
+                    g_hl_tag_type = 23u;
+                    g_hl_tag_fmt = static_cast<unsigned>(DXGI_FORMAT_R16G16B16A16_UNORM);
+                    g_hl_tag_on = 1;
+                }
                 const NVSDK_NGX_Result r = evaluate(list.get(), dlss, params, nullptr);
                 g_cam_use = 0;
                 g_hl_tag_on = 0;
@@ -4176,6 +4657,17 @@ int main(int argc, char **argv)
                 list->CopyResource(backbuffer.get(), sdrhdr.out.get());
             }
             else list->CopyResource(backbuffer.get(), s_col[k].get());
+            if (find_now)
+            {
+                find.compose(list.get(), sdrhdr.on ? 12u : k);   // the colour the back buffer got
+                if (find.show.get() != nullptr)
+                {   // a test (HostHudFindShow): the back buffer gets the picture with the found HUD tinted instead.
+                    // (2026-12-09: the tint was first put into the UI colour told to frame generation - nothing of it
+                    // was seen: frame generation does not paint that colour, it takes it as a hint.)
+                    find.compose_show(list.get(), sdrhdr.on ? 12u : k, (sdrhdr.on || hdr->color_space != 1u) ? 0.58f : 1.0f);
+                    list->CopyResource(backbuffer.get(), find.show.get());
+                }
+            }
             osd.record(list.get(), backbuffer.get(), width, height, hdr->osd_corner, k);
             D3D12_RESOURCE_BARRIER end[] = {
                 Transition(backbuffer.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
@@ -4388,17 +4880,30 @@ int main(int argc, char **argv)
         {   // THE HUD REGION IN TILES: the add-on follows the set while the switch is on and this side has measured
             // within the last second (no measurement - frame generation off, a menu without the HUD's frame - and
             // the region crosses whole again, so the first measurement afterwards is of a whole one)
-            const bool want = g_hl_tiles && hl.ok && hl.ttotal != 0u && t_tile_meas != 0 && ms(t_tile_meas, t_wake) < 1000.0;
+            // SDR GAME, HDR OUT (2026-12-09): the game's HUD-less frame or layer is not used there, yet the add-on went
+            // on carrying it whole (32 MiB a frame at 4K, for nothing). Asked for in NO tile, the add-on carries only
+            // the sixteenth it looks through in turn. (HostHudWhole does not hold here: nothing is done with it.)
+            const bool idle = sdrhdr.on && hl.ok && hl.ttotal != 0u;
+            if (idle)
+            {
+                for (UINT wd = 0; wd < MGPU_LINK_TILE_WORDS; ++wd)
+                    if (hdr->hl_tile_bits[wd] != 0u) hdr->hl_tile_bits[wd] = 0u;
+                g_tile_act = 0u;
+            }
+            const bool want = idle || (g_hl_tiles && hl.ok && hl.ttotal != 0u && t_tile_meas != 0 && ms(t_tile_meas, t_wake) < 1000.0);
             if ((hdr->hl_tile_on != 0u) != want)
             {
                 hdr->hl_tile_on = want ? 1u : 0u;
                 if (tile_lines < 40u)
                 {
                     ++tile_lines;
-                    if (want) Log("the HUD region in tiles: ON - %u of %u tiles hold HUD; the add-on carries those and a sixteenth of the "
+                    if (idle) Log("the HUD region in tiles: ON with no tile asked for - SDR game, HDR out does not use the game's HUD "
+                                  "picture; the add-on carries a sixteenth of the %u tiles in turn (a whole region is %.1f MiB)",
+                                  hl.ttotal, g_tile_whole / 1048576.0);
+                    else if (want) Log("the HUD region in tiles: ON - %u of %u tiles hold HUD; the add-on carries those and a sixteenth of the "
                                   "others in turn (a whole region is %.1f MiB)", g_tile_act, hl.ttotal, g_tile_whole / 1048576.0);
                     else Log("the HUD region in tiles: off - the region crosses whole (%s)",
-                             !g_hl_tiles ? "the panel's switch" : "nothing measured for a second: no HUD frame came, or frame generation is off");
+                             !g_hl_tiles ? "HostHudWhole in the file" : "nothing measured for a second: no HUD frame came, or frame generation is off");
                 }
             }
             g_tile_state = !g_hl_tiles ? 0u : (hl.ok && hl.ttotal == 0u ? 3u : (want ? 2u : 1u));
@@ -4561,6 +5066,7 @@ int main(int argc, char **argv)
         }
         if (ms(t_report, t_wake) >= 5000.0)
         {
+            g_log_hold = true;   // see g_log_hold: the report's lines in one write, at its end
             {   // the game's camera for frame generation (CamSetConstants): its state when it changes, then the figures
                 static LONG cam_said = 0x7FFFFFFF;
                 static bool first_said = false;
@@ -4605,6 +5111,11 @@ int main(int argc, char **argv)
                         "generation %llu time(s), tags not readable %llu | last measured: %.1f%% of the frame differs from it (the HUD)",
                         !g_hl_enable ? "switched off in the panel" : (g_hl_state == 2 ? "in use" : (g_hl_state == 4 ? "in use (the UI layer)" : (g_hl_state == 3 ? "NOT in use" : "waiting"))),
                         hdr->hl_sent, g_hl_used_n, g_hl_refused_n, g_hl_tagged, g_hl_tag_odd, g_hl_share < 0.0 ? 0.0 : g_hl_share * 100.0);
+                if (find.ok && g_hud_find)
+                    Log("the HUD found by what stays on the screen: %s | frames judged %llu, told to frame generation %llu | marked now: %.2f%% of the picture",
+                        g_find_state == 2 ? "in use" : (g_find_state == 3 ? "NOT in use (too much of the picture)" : (g_find_state == 4 ? "not in use (the game's own is)" :
+                        (g_find_state == 6 ? "not in use (the relay's DLSS 5 makes the frame)" : "looking"))),
+                        g_find_judged_n, g_find_used_n, g_find_share < 0.0 ? 0.0 : g_find_share * 100.0);
             }
             {   // see NEVER FASTER THAN THE DISPLAY
                 g_even_frames_n = even_frames; g_even_early_n = even_early; g_even_held_n = even_held; g_even_dropped_n = even_dropped;
@@ -4649,6 +5160,8 @@ int main(int argc, char **argv)
             hdr->host_lat_us = static_cast<int64_t>(st_total.mean() * 1000.0);
             rep_presented = presented;
             t_report = t_wake;
+            g_log_hold = false;
+            if (g_log) fflush(g_log);
             st_in.clear(); st_rec.clear(); st_wake.clear(); st_call.clear(); st_total.clear(); st_done.clear(); st_present.clear(); st_mult.clear();
         }
     }

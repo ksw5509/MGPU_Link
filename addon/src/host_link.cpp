@@ -268,6 +268,15 @@ bool make_shared(const D3D12_RESOURCE_DESC &like, const wchar_t *what, int k, ID
 
 void free_all()
 {
+    // 2026-12-09: the last frame's copies into these textures may still be running on the output card (the queue was
+    // signalled, not waited for). A texture released under a running copy is the kind of thing a driver answers with a
+    // reset - and after a reset the program cannot be started again. So: up to 200 ms for the fence to pass the last
+    // frame. A device that is gone answers at once (its fence reads all ones).
+    if (g_fence != nullptr && g_n != 0ull)
+    {
+        const ULONGLONG t0 = GetTickCount64();
+        while (g_fence->GetCompletedValue() < g_n && GetTickCount64() - t0 < 200ull) Sleep(1);
+    }
     for (unsigned k = 0; k < RING; ++k)
     {
         if (g_hcol[k]) { CloseHandle(g_hcol[k]); g_hcol[k] = nullptr; }
@@ -325,7 +334,10 @@ void host_lost(int why, unsigned code, const char *text)
 {
     const long long now = qpc();
     const HRESULT gone = g_dev != nullptr ? g_dev->GetDeviceRemovedReason() : S_OK;
-    const bool quick = g_up_qpc != 0 && g_qpf > 0 && now - g_up_qpc < 20ll * g_qpf;
+    // A short run: ended within 20 s of its start - or, when it hung (why 3: 30 s pass before that is known, and the
+    // picture stands still all the while), within 5 minutes. Two of those in a row and it is not started again
+    // (2026-12-09: a program that hangs at every start was started 5 times, over two minutes of a still picture).
+    const bool quick = g_up_qpc != 0 && g_qpf > 0 && now - g_up_qpc < (why == 3 ? 300ll : 20ll) * g_qpf;
     g_quick = quick ? g_quick + 1 : 0;
     const int done = g_restarts.load(std::memory_order_relaxed);
     {   // its log, before the next start writes over it
@@ -356,7 +368,7 @@ void host_lost(int why, unsigned code, const char *text)
         char w[420];
         snprintf(w, sizeof w, "%s It is NOT started again: %s. The program's log is kept as mgpu_host\\mgpu_host_prev.log.", text,
                  done >= kRestartMax ? "it was started again 5 times in this run already"
-                                     : "two starts in a row each ended within 20 s");
+                                     : "two starts in a row each ended at once (within 20 s, or hung within 5 minutes)");
         turn_off(w);
         return;
     }
@@ -1019,7 +1031,8 @@ bool handoff()
     MemoryBarrier();
     SetEvent(g_ev);
 
-    if ((g_n % 60ull) == 0ull && g_proc != nullptr && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0)
+    // every frame (2026-12-09; it was every 60th: up to a second and a half of a still picture before the 3 s even began)
+    if (g_proc != nullptr && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0)
     {
         DWORD code = 0; GetExitCodeProcess(g_proc, &code);
         char w[220];

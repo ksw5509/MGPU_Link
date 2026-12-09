@@ -2975,6 +2975,14 @@ struct HudFind
         const D3D12_RESOURCE_BARRIER b1 = Transition(uio.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd);
         list->ResourceBarrier(1, &b1);
     }
+    // Switched off in the panel: everything is given back (some 80 MiB at 4K); init makes it again. Only when nothing
+    // of it is in a command list still running (the caller waits a few hundred frames after its last use).
+    void release()
+    {
+        lum[0].put(); lum[1].put(); conf.put(); uio.put(); show.put(); cnt.put(); zero.put(); rb.put();
+        heap.put(); signature.put(); pso_a.put(); pso_b.put();
+        ok = false; have_prev = false; measured = false; first = true; flip = 0;
+    }
     // A test (HostHudFindShow): `show` = the same colour with the found HUD tinted (level: the tint's brightness in the
     // picture's own terms); it rests as a copy's source, for the back buffer.
     void compose_show(ID3D12GraphicsCommandList *list, UINT src, float level)
@@ -3736,6 +3744,7 @@ int main(int argc, char **argv)
     HudFind find;
     unsigned long long find_fresh = 0, find_last = 0;   // fresh frames counted, and the one detect ran on last
     bool find_can = false, find_tried = false;
+    unsigned find_off = 0;        // fresh frames since it was switched off in the panel with its textures still made
     if (!fg_inputs || motion.get() == nullptr)
         Log("the HUD found by what stays on the screen: not possible (no vectors for frame generation this session)");
     else if (color_fmt != DXGI_FORMAT_R10G10B10A2_UNORM && color_fmt != DXGI_FORMAT_R8G8B8A8_UNORM && color_fmt != DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -3823,6 +3832,8 @@ int main(int argc, char **argv)
     char front_class[64] = "";
     bool front_popup = false;     // the window in front is one of the game's own that is not its picture (see below)
     HWND ghost_fg = nullptr;      // see ANOTHER PROGRAM IN FRONT THAT IS NOT TO BE SEEN: the one last taken as nobody
+    long long ghost_since = 0;    // when it was first found so
+    bool ghost_asked = false;     // the game was asked to take the focus because of it
     unsigned ghost_lines = 0;
     long long t_find = 0;         // when the game's picture window was last looked for
     const DWORD self_pid = GetCurrentProcessId();
@@ -4092,26 +4103,44 @@ int main(int argc, char **argv)
             // is hidden; nothing is in front of the game then. Such a window is nobody in front: this window comes back.
             // The game is asked to take the focus as well (once; Windows may refuse that to a program that is not in
             // front itself - then the first click on the picture does it, as before).
+            // WHEN IT IS ASKED (2026-12-09, after the first release with this): it was asked at the first sight of such
+            // a window - and the log showed three of those within a minute that were no log-in page at all: the
+            // windows Windows itself puts in front for some tens of milliseconds while Alt+Tab is pressed (classes
+            // ForegroundStaging, XamlExplorerHostIslandWindow). Windows refused all three; had it not, the game would
+            // have taken the focus back in the middle of the user's Alt+Tab. So: only for a window that is STILL the
+            // one in front after a second (the log-in page's was, for 25 s), and never for a window that is merely on
+            // another display - the user clicked that one, it is where they want to be (and a refused request makes
+            // the game's taskbar button flash).
             if (front == 3)
             {
                 int why = 0;
                 if (!WindowSeen(fg, screen, &why))
                 {
                     front = 0;
+                    char cls[64] = "";
                     if (fg != ghost_fg)
                     {
-                        ghost_fg = fg;
-                        char cls[64] = "";
+                        ghost_fg = fg; ghost_since = t_wake; ghost_asked = false;
                         GetClassNameA(fg, cls, sizeof cls);
-                        if (game_window == nullptr || !IsWindow(game_window)) game_window = FindGameWindow(game_pid);
-                        const BOOL took = game_window != nullptr ? SetForegroundWindow(game_window) : FALSE;
                         if (ghost_lines < 20u)
                         {
                             ++ghost_lines;
                             Log("in front: a window of another program that is not to be seen (class %s: %s) - taken as nobody in front, this "
-                                "window stays; the game asked to take the focus: %s", cls,
-                                why == 1 ? "not visible" : (why == 2 ? "minimised" : (why == 3 ? "no size" : (why == 4 ? "not on this display" : "cloaked"))),
-                                took ? "done" : "Windows did not allow it (a click on the picture does it)");
+                                "window stays", cls,
+                                why == 1 ? "not visible" : (why == 2 ? "minimised" : (why == 3 ? "no size" : (why == 4 ? "not on this display" : "cloaked"))));
+                        }
+                    }
+                    else if (!ghost_asked && why != 4 && ms(ghost_since, t_wake) >= 1000.0)
+                    {
+                        ghost_asked = true;
+                        if (game_window == nullptr || !IsWindow(game_window)) game_window = FindGameWindow(game_pid);
+                        const BOOL took = game_window != nullptr ? SetForegroundWindow(game_window) : FALSE;
+                        GetClassNameA(fg, cls, sizeof cls);
+                        if (ghost_lines < 20u)
+                        {
+                            ++ghost_lines;
+                            Log("in front: that window (class %s) is still the one in front after a second - the game asked to take the focus: %s",
+                                cls, took ? "done" : "Windows did not allow it (a click on the picture does it)");
                         }
                     }
                 }
@@ -4245,6 +4274,20 @@ int main(int argc, char **argv)
             if (fresh) { if (has_in) noin_run = 0u; else if (noin_run < 1000000u) ++noin_run; }
             if (fresh) ++find_fresh;
             if (find_can && !find_tried && g_hud_find) find_setup();   // switched on in the panel just now
+            // Switched off in the panel: its textures are given back (2026-12-09: they stayed until the game ended) -
+            // after 600 fresh frames, so that no list that used them is still running and a switch moved back and
+            // forth makes nothing twice. Switched on again, they are made again (find_setup).
+            if (find.ok && !g_hud_find)
+            {
+                if (fresh && ++find_off >= 600u)
+                {
+                    find.release();
+                    find_tried = false; find_off = 0u;
+                    g_find_state = 0;
+                    Log("the HUD found by what stays on the screen: switched off in the panel - its textures are given back; set up again when it is switched on");
+                }
+            }
+            else find_off = 0u;
             const bool still = fg_ok && !has_in && g_menu_fg && noin_run >= 3u;
             if (fresh && still != still_was)
             {

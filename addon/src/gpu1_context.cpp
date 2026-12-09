@@ -10814,6 +10814,7 @@ namespace
         unsigned long long sf_bus_last_f = 0;
         unsigned long long sf_bus_last_ms = 0;
         unsigned mvec_rej_said_w = 0, mvec_rej_said_h = 0, mvec_rej_said_fmt = 0;
+        unsigned mvec_rej_defer = 0;   // MGPU Link: report windows the R169 line was put off, waiting for one with vectors
 
         // ---- R170: the producer pauses while a swapchain event is in flight ----
         unsigned long long swapguard_paused_frames = 0;
@@ -25523,7 +25524,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         "binds, and MVec never reaches the model whatever the rest of this line "
                         "says. SKIPPED IS NOT AN ERROR - it counts frames with no vectors, which "
                         "is what a menu looks like, and those frames are handed NONE rather than "
-                        "the last frame's motion.",
+                        "the last frame's motion.%s",
                         f, s.mvec_copies.load(std::memory_order_relaxed),
                         s.mvec_missing.load(std::memory_order_relaxed),
                         s.mvec_size_rejects.load(std::memory_order_relaxed),
@@ -25539,7 +25540,11 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         (unsigned long long)s.slot_bytes,
                         s.mvec_unpacks, s.mvec_bound, s.mvec_skipped,
                         s.mvec_scale_x, s.mvec_scale_y,
-                        (mtot != 0) ? (100.0 * (double)s.mvec_seen_valid / (double)mtot) : 0.0);
+                        (mtot != 0) ? (100.0 * (double)s.mvec_seen_valid / (double)mtot) : 0.0,
+                        // MGPU Link (2026-12-09): what size-rejected is NOT, on the line it is read from
+                        (mgpu::hostlink::on() && s.mvec_size_rejects.load(std::memory_order_relaxed) != 0ull)
+                            ? " WITH MGPU LINK, SIZE-REJECTED IS NOT LOST VECTORS: vectors of another size are resampled at the "
+                              "game's DLSS call and sent (copies counts them); size-rejected counts the second route's tries." : "");
                     mgpu::diag::info(ml);
                     if (mgpu::altngx::wanted() || mgpu::altffx::wanted())
                     {   // R382 (N01950's [R139b], on the contract path only): which buffer wrote the lane last
@@ -25711,25 +25716,55 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                             (rw != s.mvec_rej_said_w || rh != s.mvec_rej_said_h ||
                              rf != s.mvec_rej_said_fmt))
                         {
+                            // MGPU Link (2026-12-09): with it, another SIZE in the same format is not lost - the
+                            // copy at the game's DLSS call resamples it to the lane's size (mvfit) and it is sent;
+                            // what is counted here are the tries of the second route, which cannot. The sentence
+                            // below said "the frame ships without vectors" all the same, as a WARN, on runs where
+                            // every frame carried them (Wuthering Waves: 15077 "refusals", 100 % with vectors). So
+                            // it is said as it is - once a window with vectors has shown it; put off for up to
+                            // three windows (a menu has no vectors), then the old sentence after all.
+                            const bool link_fmt = mgpu::hostlink::on() && rf == s.mvec_format;
+                            const bool carried = now_copies > s.mvec_copies_last_report;
+                            if (link_fmt && !carried && s.mvec_rej_defer < 3u) ++s.mvec_rej_defer;
+                            else
+                            {
                             s.mvec_rej_said_w = rw; s.mvec_rej_said_h = rh;
                             s.mvec_rej_said_fmt = rf;
+                            s.mvec_rej_defer = 0u;
                             char r169[1200];
-                            snprintf(r169, sizeof r169,
-                                "[MGPU][R169] MVEC REFUSED ON SIZE: armed %ux%u fmt=%u against a "
-                                "candidate of %ux%u fmt=%u - %llu refusal(s) so far, %llu in this "
-                                "window. THE SLOT IS SIZED ONCE, AT ARM, and a copy against a "
-                                "different footprint would write past the region and into the "
-                                "next slot, so this refusal is correct and the frame ships "
-                                "without vectors. What it means is that the probe is now "
-                                "publishing a DIFFERENT resource from the one the arm was sized "
-                                "from - a swapchain rebuild or a resolution change will do it. "
-                                "Until the two agree again the lane carries nothing, and the "
-                                "model falls back to deriving motion from colour. This line "
-                                "exists because size-rejected counted for months without naming "
-                                "a dimension, which sent readers to the install.",
-                                s.mvec_w, s.mvec_h, s.mvec_format, rw, rh, rf,
-                                now_rej, now_rej - s.mvec_rejects_last_report);
-                            mgpu::diag::warn(r169);
+                            if (link_fmt && carried)
+                            {
+                                snprintf(r169, sizeof r169,
+                                    "[MGPU][R169] the game's vectors are %ux%u now and the lane was armed at %ux%u (fmt=%u): "
+                                    "MGPU Link resamples them to the lane's size at the game's DLSS call and they ARE SENT - "
+                                    "%llu frame(s) with vectors in this window. The size-rejected figure on the [R78] line "
+                                    "(%llu so far, %llu in this window) counts the tries of the second route, which cannot "
+                                    "resample; they cost no frame. Nothing to do.",
+                                    rw, rh, s.mvec_w, s.mvec_h, s.mvec_format,
+                                    now_copies - s.mvec_copies_last_report,
+                                    now_rej, now_rej - s.mvec_rejects_last_report);
+                                mgpu::diag::info(r169);
+                            }
+                            else
+                            {
+                                snprintf(r169, sizeof r169,
+                                    "[MGPU][R169] MVEC REFUSED ON SIZE: armed %ux%u fmt=%u against a "
+                                    "candidate of %ux%u fmt=%u - %llu refusal(s) so far, %llu in this "
+                                    "window. THE SLOT IS SIZED ONCE, AT ARM, and a copy against a "
+                                    "different footprint would write past the region and into the "
+                                    "next slot, so this refusal is correct and the frame ships "
+                                    "without vectors. What it means is that the probe is now "
+                                    "publishing a DIFFERENT resource from the one the arm was sized "
+                                    "from - a swapchain rebuild or a resolution change will do it. "
+                                    "Until the two agree again the lane carries nothing, and the "
+                                    "model falls back to deriving motion from colour. This line "
+                                    "exists because size-rejected counted for months without naming "
+                                    "a dimension, which sent readers to the install.",
+                                    s.mvec_w, s.mvec_h, s.mvec_format, rw, rh, rf,
+                                    now_rej, now_rej - s.mvec_rejects_last_report);
+                                mgpu::diag::warn(r169);
+                            }
+                            }
                         }
 
                         // (b) SILENT. The hook did not fire at all - nothing

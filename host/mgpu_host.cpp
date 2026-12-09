@@ -1024,6 +1024,9 @@ void MakeTexture(ID3D12Device *device, UINT width, UINT height, DXGI_FORMAT form
 // Is this window there to be seen on the display `screen`: visible, not minimised, of some size, on that display, and
 // not cloaked (DWM hides a cloaked window though it calls itself visible; dwmapi.dll is asked by name, it is not linked).
 // `why` (may be null): 1 not visible, 2 minimised, 3 no size, 4 not on the display, 5 cloaked; 0 = seen.
+// ON THE DISPLAY (2026-12-09): a window MAXIMISED on the display next to this one reaches a few pixels over the edge
+// (its sizing border, 8 at 100 %), and "any overlap" took it for a window on this display - while the same window not
+// maximised was not. On this display now means: at least 32 pixels of it each way, or at least half of the window.
 bool WindowSeen(HWND wnd, const RECT &screen, int *why)
 {
     int w = 0;
@@ -1032,6 +1035,8 @@ bool WindowSeen(HWND wnd, const RECT &screen, int *why)
     else if (IsIconic(wnd)) w = 2;
     else if (!GetWindowRect(wnd, &r) || r.right - r.left < 8 || r.bottom - r.top < 8) w = 3;
     else if (!IntersectRect(&x, &r, &screen)) w = 4;
+    else if (!(x.right - x.left >= 32 && x.bottom - x.top >= 32) &&
+             2ll * (x.right - x.left) * (x.bottom - x.top) < static_cast<long long>(r.right - r.left) * (r.bottom - r.top)) w = 4;
     else
     {
         typedef HRESULT (WINAPI *attr_fn)(HWND, DWORD, PVOID, DWORD);

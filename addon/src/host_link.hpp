@@ -67,6 +67,13 @@ bool handoff();
 // output program hands it to frame generation as the HUD-less colour, and to an add-on's DLSS 5 in place of the frame.
 // hudless_wanted(): LinkHudLess in mgpu.ini (absent = 1), with the link; read once.
 bool hudless_wanted();
+// THE TONE MAPPING SHADER, LEARNED (2026-12-12): Crimson Desert's update of 2026-12-11 changed its tone mapping shader, and the
+// CRC-32 the HUD-less frame was found by (dllmain, hlfind::kTonemap) was never seen again. In a game with no known way the
+// add-on now looks for the step itself (dllmain, hlfind: learn) and keeps what it found in mgpu.ini (LinkTonemapCrc, as
+// 0x........), read at the next start beside the known ones. LinkTonemapLearn=0 in mgpu.ini: no looking.
+unsigned tonemap_crc_saved();          // 0: none kept
+bool tonemap_learn_wanted();
+bool tonemap_crc_save(unsigned crc);   // writes LinkTonemapCrc into mgpu.ini; false when it could not
 // A way to the HUD-less picture is known in this game (dllmain: the tone mapping shader of Crimson Desert was created).
 // Asked at the arm: without one no region is laid out in the slot, so nothing extra crosses to the other card.
 void note_hl_source();

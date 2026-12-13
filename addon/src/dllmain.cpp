@@ -44,6 +44,7 @@
 #include <mutex>      // MGPU Link: the HUD-less frame's armed lists (hlfind)
 #include <array>
 #include <string>
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 #include <chrono>     // T1.1 FrameCap (FrameCap line present only)
@@ -4746,6 +4747,14 @@ static void on_finish_present(reshade::api::command_queue *queue, reshade::api::
 namespace hlfind
 {
 const uint32_t kTonemap[2] = { 0xC8F3C12Cu, 0xD5EB7D0Bu };
+// THE TONE MAPPING SHADER, LEARNED (2026-12-12; host_link.hpp says why): the one found and kept in mgpu.ini counts like the
+// two above from the start of the next run.
+bool is_tonemap(uint32_t crc)
+{
+    if (crc == kTonemap[0] || crc == kTonemap[1]) return true;
+    const unsigned kept = mgpu::hostlink::tonemap_crc_saved();
+    return kept != 0u && crc == kept;
+}
 std::atomic<int> g_want{-1};
 std::atomic<uint64_t> g_pipe[8];
 std::atomic<unsigned> g_pipe_n{0};
@@ -5006,6 +5015,153 @@ bool on_indirect(reshade::api::command_list *c, reshade::api::indirect_command t
     rec_line_locked(c, l);
     return false;
 }
+// ---- THE TONE MAPPING SHADER, LEARNED (2026-12-12) ----
+// Crimson Desert's update of 2026-12-11 changed its tone mapping shader: the CRC-32 above was never seen again, and with
+// it the HUD-less frame was gone ("no way to it is known in this game" at every arm). So, while no way of the game's is
+// known, the steps on_barrier takes the picture by are followed for EVERY compute shader at once: on a list, a compute
+// shader bound (its CRC-32); then the first texture of the frame's size that list turns from UNORDERED_ACCESS into a
+// shader resource (that shader's output); then a texture of the frame's size the same list turns from RENDER_TARGET
+// into a shader resource while it draws into another texture of the frame's size (the HUD's texture done, the picture
+// under it). The shader that does this in (nearly) every frame, and no other half as often, is the tone mapping: kept in
+// mgpu.ini (LinkTonemapCrc) for the next start, and its pipelines are watched from now on (an arm that comes after this
+// - the output program started again - lays out the HUD-less region). Nothing of the game's is changed. At most 3 rounds
+// of 600 frames, each round's result in the log, then no more looking in this run. LinkTonemapLearn=0: none of it.
+std::mutex g_learn_mx;
+struct learn_list { uint32_t cs = 0u; uint32_t cand = 0u; unsigned stage = 0u; uint64_t rt = 0ull; };
+std::unordered_map<uint64_t, learn_list> g_learn_lists;
+struct learn_hit { unsigned n = 0u; uint64_t frame = ~0ull; };
+std::unordered_map<uint32_t, learn_hit> g_learn_hits;
+std::atomic<int> g_learn{-1};          // -1 not decided yet, 0 off or done, 1 looking
+std::atomic<uint64_t> g_learn_from{0};
+unsigned g_learn_round = 0u;
+bool learning()
+{
+    int l = g_learn.load(std::memory_order_relaxed);
+    if (l < 0)
+    {
+        l = (want() && mgpu::hostlink::tonemap_learn_wanted()) ? 1 : 0;
+        g_learn.store(l, std::memory_order_relaxed);
+    }
+    if (l == 0) return false;
+    // a way of the game's own is known (a known shader, Cyberpunk 2077's final pass, the experimental search): nothing to look for
+    return g_pipe_n.load(std::memory_order_relaxed) == 0u && g_ui_pipe_n.load(std::memory_order_relaxed) == 0u &&
+           !mgpu::hostlink::hl_source_known();
+}
+bool learn_frame_size(reshade::api::device *dev, uint64_t r, unsigned fw, unsigned fh)
+{
+    if (dev == nullptr || r == 0ull) return false;
+    const reshade::api::resource_desc d = dev->get_resource_desc(reshade::api::resource{ r });
+    return d.type == reshade::api::resource_type::texture_2d && d.texture.width == fw && d.texture.height == fh;
+}
+void learn_bind(reshade::api::command_list *c, reshade::api::pipeline p)
+{
+    uint32_t cs = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_rec_mx);
+        auto it = g_pipe_crc.find(p.handle);
+        if (it != g_pipe_crc.end()) cs = it->second[2];
+    }
+    if (cs == 0u) return;
+    std::lock_guard<std::mutex> lk(g_learn_mx);
+    if (g_learn_lists.size() > 4096u) g_learn_lists.clear();
+    learn_list &e = g_learn_lists[reinterpret_cast<uint64_t>(c)];
+    e.cs = cs;
+    if (e.stage != 1u) { e.stage = 0u; e.cand = 0u; }   // a shader whose output was seen stays the one, as an armed list does
+}
+void learn_rt(reshade::api::command_list *c, uint64_t res)
+{
+    std::lock_guard<std::mutex> lk(g_learn_mx);
+    auto it = g_learn_lists.find(reinterpret_cast<uint64_t>(c));
+    if (it != g_learn_lists.end()) it->second.rt = res;
+}
+void learn_reset(reshade::api::command_list *c)
+{
+    std::lock_guard<std::mutex> lk(g_learn_mx);
+    g_learn_lists.erase(reinterpret_cast<uint64_t>(c));
+}
+void learn_barrier(reshade::api::command_list *c, uint32_t count, const reshade::api::resource *res,
+                   const reshade::api::resource_usage *was_s, const reshade::api::resource_usage *now_s)
+{
+    const unsigned fw = g_bb_w.load(std::memory_order_relaxed), fh = g_bb_h.load(std::memory_order_relaxed);
+    reshade::api::device *const dev = c->get_device();
+    if (fw == 0u || fh == 0u || dev == nullptr) return;
+    const uint32_t ua = static_cast<uint32_t>(reshade::api::resource_usage::unordered_access);
+    const uint32_t sr = static_cast<uint32_t>(reshade::api::resource_usage::shader_resource);
+    const uint32_t rtu = static_cast<uint32_t>(reshade::api::resource_usage::render_target);
+    const uint64_t frame = g_frame.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_learn_mx);
+    auto it = g_learn_lists.find(reinterpret_cast<uint64_t>(c));
+    if (it == g_learn_lists.end() || it->second.stage >= 2u) return;
+    learn_list &e = it->second;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t was = static_cast<uint32_t>(was_s[i]), now = static_cast<uint32_t>(now_s[i]);
+        if ((now & sr) == 0u || (now & ua) != 0u || res[i].handle == 0) continue;
+        if (e.stage == 0u ? (was & ua) == 0u : (was & rtu) == 0u) continue;
+        if (!learn_frame_size(dev, res[i].handle, fw, fh)) continue;
+        if (e.stage == 0u) { e.cand = e.cs; e.stage = 1u; return; }
+        if (e.rt != 0ull && e.rt != res[i].handle && learn_frame_size(dev, e.rt, fw, fh))
+        {
+            learn_hit &h = g_learn_hits[e.cand];
+            if (h.frame != frame) { h.frame = frame; ++h.n; }
+        }
+        e.stage = 2u;
+        return;
+    }
+}
+// at the game's present: a round of 600 frames done - what was seen, and the shader if one stands out
+void learn_present(uint64_t f)
+{
+    uint64_t from = g_learn_from.load(std::memory_order_relaxed);
+    if (from == 0ull) { g_learn_from.store(f, std::memory_order_relaxed); return; }
+    if (f - from < 600ull) return;
+    std::vector<std::pair<unsigned, uint32_t>> seen;
+    {
+        std::lock_guard<std::mutex> lk(g_learn_mx);
+        for (const auto &h : g_learn_hits) seen.emplace_back(h.second.n, h.first);
+        g_learn_hits.clear();
+    }
+    std::sort(seen.begin(), seen.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    const unsigned frames = static_cast<unsigned>(f - from);
+    ++g_learn_round;
+    char top[200] = "none";
+    {
+        size_t at = 0;
+        for (size_t i = 0; i < seen.size() && i < 4u && at + 40 < sizeof top; ++i)
+            at += static_cast<size_t>(snprintf(top + at, sizeof top - at, "%s0x%08X in %u", i ? ", " : "", seen[i].second, seen[i].first));
+    }
+    const bool found = !seen.empty() && seen[0].first * 10u >= frames * 7u && (seen.size() < 2u || seen[1].first * 2u < seen[0].first);
+    char l[520];
+    if (found)
+    {
+        const uint32_t crc = seen[0].second;
+        const bool kept = mgpu::hostlink::tonemap_crc_save(crc);
+        unsigned placed = 0u;
+        {
+            std::vector<uint64_t> pipes;
+            {
+                std::lock_guard<std::mutex> lk(g_rec_mx);
+                for (const auto &p : g_pipe_crc) if (p.second[2] == crc) pipes.push_back(p.first);
+            }
+            for (uint64_t p : pipes) if (slot_put(g_pipe, g_pipe_n, p)) ++placed;
+        }
+        if (placed != 0u) mgpu::hostlink::note_hl_source();
+        snprintf(l, sizeof l, "[MGPU][LINK] THE HUD-LESS FRAME, LEARNED: the game's tone mapping is the compute shader CRC-32 0x%08X "
+                 "(its steps seen in %u of %u frames; the others: %s) - %s mgpu.ini (LinkTonemapCrc), %u pipeline(s) of it watched from now "
+                 "on. The HUD-less frame is taken from the next start of the game, or of the output program.",
+                 crc, seen[0].first, frames, top, kept ? "kept in" : "could NOT be written into", placed);
+        g_learn.store(0, std::memory_order_relaxed);
+    }
+    else
+    {
+        snprintf(l, sizeof l, "[MGPU][LINK] THE HUD-LESS FRAME, LOOKING (round %u of 3): no compute shader stands out as the tone mapping "
+                 "in %u frames (the steps seen, by shader: %s).%s", g_learn_round, frames, top,
+                 g_learn_round >= 3u ? " No more looking in this run." : "");
+        if (g_learn_round >= 3u) g_learn.store(0, std::memory_order_relaxed);
+    }
+    mgpu::diag::info(l);
+    g_learn_from.store(f, std::memory_order_relaxed);
+}
 void track_rt(reshade::api::command_list *c, uint32_t count, const reshade::api::resource_view *rtvs);
 void ui_take(reshade::api::command_list *cmd_list);
 // THE UI LAYER, FOUND BY ITSELF: the back buffer bound as a render target, in a game with no way of its own
@@ -5036,6 +5192,7 @@ void on_reset_list(reshade::api::command_list *c)
 {
     uint64_t me = reinterpret_cast<uint64_t>(c);
     if (me == 0ull) return;
+    if (learning()) learn_reset(c);   // see THE TONE MAPPING SHADER, LEARNED
     if (g_ui_pend_cmd.load(std::memory_order_relaxed) == me)
     {
         g_ui_pend_cmd.compare_exchange_strong(me, 0ull);
@@ -5183,7 +5340,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
         {
             if (d[j].code == nullptr || d[j].code_size == 0) continue;
             const uint32_t crc = crc32(d[j].code, d[j].code_size);
-            if (crc != kTonemap[0] && crc != kTonemap[1]) continue;
+            if (!is_tonemap(crc)) continue;
             if (slot_put(g_pipe, g_pipe_n, pipeline.handle)) mgpu::hostlink::note_hl_source();
             else mgpu::diag::info("[MGPU][LINK] THE HUD-LESS FRAME: 8 pipelines of the game's tone mapping shader are alive at once - this one is not watched.");
             if (g_said_pipe.fetch_add(1u, std::memory_order_relaxed) < 8u)
@@ -5245,6 +5402,9 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
         for (unsigned i = 0; i < un && !ours; ++i) ours = g_ui_pipe[i].load(std::memory_order_relaxed) == pipeline.handle;
         if (ours) ui_take(cmd_list);
     }
+    if (cmd_list != nullptr && pipeline.handle != 0 &&
+        (static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::pipeline_stage::compute_shader)) != 0u && learning())
+        learn_bind(cmd_list, pipeline);   // see THE TONE MAPPING SHADER, LEARNED
     const unsigned n = g_pipe_n.load(std::memory_order_acquire);
     if (n == 0u || cmd_list == nullptr || pipeline.handle == 0) return;
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::pipeline_stage::compute_shader)) == 0u) return;
@@ -5308,6 +5468,8 @@ void on_barrier(reshade::api::command_list *cmd_list, uint32_t count, const resh
             g_ui_seen_frame.store(g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
     }
+    if (cmd_list != nullptr && resources != nullptr && old_states != nullptr && new_states != nullptr && learning())
+        learn_barrier(cmd_list, count, resources, old_states, new_states);   // see THE TONE MAPPING SHADER, LEARNED
     if (g_armed_n.load(std::memory_order_acquire) == 0u || cmd_list == nullptr || resources == nullptr ||
         old_states == nullptr || new_states == nullptr) return;
     const uint64_t cmd = reinterpret_cast<uint64_t>(cmd_list);
@@ -5378,6 +5540,13 @@ void on_barrier(reshade::api::command_list *cmd_list, uint32_t count, const resh
 // The render target the armed list draws to now (bind_render_targets_and_depth_stencil or begin_render_pass).
 void track_rt(reshade::api::command_list *c, uint32_t count, const reshade::api::resource_view *rtvs)
 {
+    if (c != nullptr && learning())
+    {   // see THE TONE MAPPING SHADER, LEARNED
+        uint64_t r = 0ull;
+        if (count != 0u && rtvs != nullptr && rtvs[0].handle != 0)
+            if (reshade::api::device *dev = c->get_device()) r = dev->get_resource_from_view(rtvs[0]).handle;
+        learn_rt(c, r);
+    }
     if (g_armed_n.load(std::memory_order_acquire) == 0u || c == nullptr) return;
     const uint64_t cmd = reinterpret_cast<uint64_t>(c);
     uint64_t res = 0ull;
@@ -5390,6 +5559,7 @@ void track_rt(reshade::api::command_list *c, uint32_t count, const reshade::api:
 void on_game_present(reshade::api::swapchain *chain)
 {
     const uint64_t f = g_frame.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (learning()) learn_present(f);   // see THE TONE MAPPING SHADER, LEARNED
     if (chain != nullptr)
     {
         const uint32_t nb = chain->get_back_buffer_count();

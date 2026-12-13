@@ -596,6 +596,50 @@ bool ui_auto()
 // A game's own way (a known shader) wins; with none, the experimental search counts as the way, and it is a HUD layer.
 bool hl_is_ui() { return g_hl_ui.load(std::memory_order_relaxed) != 0 || (g_hl_source.load(std::memory_order_relaxed) == 0 && ui_auto()); }
 bool hl_source_known() { return g_hl_source.load(std::memory_order_relaxed) != 0 || ui_auto(); }
+unsigned tonemap_crc_saved()
+{
+    static std::atomic<long long> kept{-1};
+    long long k = kept.load(std::memory_order_relaxed);
+    if (k >= 0) return static_cast<unsigned>(k);
+    k = 0;
+    wchar_t dir[MAX_PATH];
+    if (module_dir(dir, MAX_PATH))
+    {
+        wchar_t path[MAX_PATH];
+        _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
+        FILE *f = nullptr;
+        if (_wfopen_s(&f, path, L"rb") == 0 && f != nullptr)
+        {
+            std::vector<char> buf(mgpu::config::MAX_BYTES + 2u, '\0');
+            const size_t got = fread(buf.data(), 1, mgpu::config::MAX_BYTES + 1u, f);
+            fclose(f);
+            if (got <= mgpu::config::MAX_BYTES)
+            {
+                buf[got] = '\0';
+                if (const char *x = mgpu::config::find(buf.data(), got, "LinkTonemapCrc"))
+                    k = static_cast<long long>(strtoul(x, nullptr, 0) & 0xFFFFFFFFul);
+            }
+        }
+    }
+    kept.store(k, std::memory_order_relaxed);
+    return static_cast<unsigned>(k);
+}
+bool tonemap_learn_wanted()
+{
+    static std::atomic<int> key{-1};
+    int k = key.load(std::memory_order_relaxed);
+    if (k < 0) { k = read_one_key("LinkTonemapLearn", 1, 0, 1); key.store(k, std::memory_order_relaxed); }
+    return k != 0 && hudless_wanted();
+}
+bool tonemap_crc_save(unsigned crc)
+{
+    wchar_t dir[MAX_PATH];
+    if (!module_dir(dir, MAX_PATH)) return false;
+    wchar_t path[MAX_PATH], val[16];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
+    _snwprintf_s(val, 16, _TRUNCATE, L"0x%08X", crc);
+    return WritePrivateProfileStringW(L"MGPU", L"LinkTonemapCrc", val, path) != FALSE;
+}
 bool hudless_wanted()
 {
     static std::atomic<int> key{-1};

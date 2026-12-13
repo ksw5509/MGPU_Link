@@ -167,8 +167,45 @@ std::wstring SelfFolder()
 }
 
 // Where a game's NGX static library finds the driver's NGX core.
+// THE NGX CORE ALREADY HERE FIRST (2026-12-13, from a user's report and fix): with the core taken from the registry's
+// path while MFG Unlock's Streamline had already loaded _nvngx.dll from another (a driver folder left from an earlier
+// install, say), this process held two copies of it: the stand-in's DLSS SR went into the one MFG Unlock does not
+// watch, so its frame generation never saw the call (NR and frame generation not together, "Streamline not detected").
+// So the copy already loaded in this process is used when there is one; the registry's path only when there is none.
+// Which one, and whether two are loaded after all, is in the log (NgxCopies).
+std::wstring ModulePath(HMODULE m)
+{
+    wchar_t p[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(m, p, MAX_PATH);
+    return (n == 0 || n >= MAX_PATH) ? std::wstring(L"?") : std::wstring(p);
+}
+// The copies of _nvngx.dll in this process, their paths one after another in `paths` (separated by " | ").
+unsigned NgxCopies(std::wstring *paths)
+{
+    HMODULE mods[1024];
+    DWORD need = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) return 0u;
+    const unsigned count = need / sizeof(HMODULE) < 1024u ? static_cast<unsigned>(need / sizeof(HMODULE)) : 1024u;
+    unsigned n = 0u;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const std::wstring p = ModulePath(mods[i]);
+        const size_t slash = p.find_last_of(L"\\/");
+        const std::wstring name = slash == std::wstring::npos ? p : p.substr(slash + 1);
+        if (_wcsicmp(name.c_str(), L"_nvngx.dll") != 0) continue;
+        if (paths != nullptr) { if (n != 0u) *paths += L" | "; *paths += p; }
+        ++n;
+    }
+    return n;
+}
 HMODULE LoadNgxCore()
 {
+    if (HMODULE here = GetModuleHandleW(L"_nvngx.dll"))
+    {   // see THE NGX CORE ALREADY HERE FIRST: held once more by this program, so it stays while this program uses it
+        const std::wstring p = ModulePath(here);
+        HMODULE held = LoadLibraryW(p.c_str());
+        return held != nullptr ? held : here;
+    }
     wchar_t dir[MAX_PATH] = {};
     DWORD size = sizeof dir;
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath", RRF_RT_REG_SZ,
@@ -412,6 +449,11 @@ ID3D12Resource *g_hl_tag_res = nullptr;        // what is tagged as frame genera
 volatile LONG g_hl_tag_on = 0;                 // 1 while the stand-in of a frame that has it is evaluated
 unsigned g_hl_tag_w = 0, g_hl_tag_h = 0, g_hl_tag_fmt = 0, g_hl_tag_type = 2u;   // 2 HUD-less colour, 23 UI colour and alpha
 unsigned long long g_hl_tag_odd = 0;
+// see HUD EDGES: a second tag beside the HUD-less colour - UI colour and alpha with the HUD widened (null: none)
+ID3D12Resource *g_hl_tag2_res = nullptr;
+unsigned g_ngx_copies = 0u;                    // see THE NGX CORE ALREADY HERE FIRST: copies of _nvngx.dll as last counted
+int g_hud_edge = 0;                            // the panel's "HUD 경계 여유" in pixels (HostHudEdge, 0..50), 0 = off
+bool g_hud_edge_show = false;                  // a test, typed into the file (HostHudEdgeShow=1): the widened HUD tinted magenta
 extern int g_tm_state;
 extern unsigned g_tm_tried_m;
 volatile LONG g_cam_use = 0;                   // 1 while the stand-in of a frame that has the game's camera is evaluated
@@ -631,9 +673,9 @@ unsigned TagWithHudLess(const void *tags, unsigned count, unsigned char *out, si
 {
     static const unsigned char kTagGuid[16] = { 0xAD, 0x5A, 0x6A, 0x4C, 0x45, 0xB4, 0x6C, 0x49, 0x87, 0xFF, 0x1A, 0xF3, 0x84, 0x5B, 0xE6, 0x53 };
     static const unsigned char kResGuid[16] = { 0xCF, 0x70, 0x9D, 0x3A, 0x18, 0x24, 0x72, 0x4B, 0x83, 0x91, 0x13, 0xF8, 0x72, 0x1C, 0x72, 0x61 };
-    alignas(8) static unsigned char res[112];
+    alignas(8) static unsigned char res[112], res2[112];
     if (g_hl_tag_on == 0 || g_hl_tag_res == nullptr || GetCurrentThreadId() != g_cam_thread) return 0u;
-    if (tags == nullptr || count == 0u || static_cast<size_t>(count + 1u) * 64u > out_bytes) return 0u;
+    if (tags == nullptr || count == 0u || static_cast<size_t>(count + 2u) * 64u > out_bytes) return 0u;
     if (!TagRead(tags, out, static_cast<size_t>(count) * 64u)) { ++g_hl_tag_odd; return 0u; }
     for (unsigned i = 0; i < count; ++i)
     {
@@ -641,6 +683,14 @@ unsigned TagWithHudLess(const void *tags, unsigned count, unsigned char *out, si
         memcpy(&type, out + i * 64u + 40u, 4);
         if (memcmp(out + i * 64u + 8u, kTagGuid, 16) != 0) { ++g_hl_tag_odd; return 0u; }   // not 64 bytes apart: left alone
         if (type == g_hl_tag_type) return 0u;                                                 // it has one already
+    }
+    // see HUD EDGES: the second, unless the add-on's own tags have one of its type
+    bool second = g_hl_tag2_res != nullptr && g_hl_tag_type != 23u;
+    for (unsigned i = 0; i < count && second; ++i)
+    {
+        unsigned type = 0;
+        memcpy(&type, out + i * 64u + 40u, 4);
+        if (type == 23u) second = false;
     }
     memset(res, 0, sizeof res);
     memcpy(res + 8, kResGuid, 16);
@@ -662,12 +712,23 @@ unsigned TagWithHudLess(const void *tags, unsigned count, unsigned char *out, si
     const unsigned type = g_hl_tag_type, life = 1u;
     memcpy(t + 40, &type, 4); memcpy(t + 44, &life, 4);
     ++g_hl_tagged;
-    return count + 1u;
+    if (!second) return count + 1u;
+    memcpy(res2, res, sizeof res2);
+    void *native2 = g_hl_tag2_res;
+    memcpy(res2 + 40, &native2, 8);
+    const unsigned fmt2 = static_cast<unsigned>(DXGI_FORMAT_R16G16B16A16_UNORM), type2 = 23u;
+    memcpy(res2 + 76, &fmt2, 4);
+    unsigned char *t2 = out + static_cast<size_t>(count + 1u) * 64u;
+    memcpy(t2, t, 64);
+    void *rp2 = res2;
+    memcpy(t2 + 32, &rp2, 8);
+    memcpy(t2 + 40, &type2, 4);
+    return count + 2u;
 }
 int TagForFrame(const void *frame, const void *viewport, const void *tags, unsigned count, void *cmd)
 {
     TagSee(tags, count, cmd, 1u);
-    alignas(8) unsigned char more[17 * 64];
+    alignas(8) unsigned char more[18 * 64];
     const unsigned n = TagWithHudLess(tags, count, more, sizeof more);
     if (n != 0u) return g_tag_real_ff(frame, viewport, more, n, cmd);
     return g_tag_real_ff(frame, viewport, tags, count, cmd);
@@ -675,7 +736,7 @@ int TagForFrame(const void *frame, const void *viewport, const void *tags, unsig
 int TagPlain(const void *viewport, const void *tags, unsigned count, void *cmd)
 {
     TagSee(tags, count, cmd, 2u);
-    alignas(8) unsigned char more[17 * 64];
+    alignas(8) unsigned char more[18 * 64];
     const unsigned n = TagWithHudLess(tags, count, more, sizeof more);
     if (n != 0u) return g_tag_real(viewport, more, n, cmd);
     return g_tag_real(viewport, tags, count, cmd);
@@ -878,7 +939,14 @@ void IniSet(const wchar_t *key, int value)
 // display's rate, or every frame would wait longer than the one before; then nothing is held and the panel says so.
 // The cost: a frame that rendered faster than its neighbours loses that head start (about a millisecond on average).
 // The switch is in the panel (Game frame rate), kept in mgpu.ini.
-bool g_even_enable = true;
+// TAKEN OUT (2026-12-12, asked for: "take it out, or make it never go over"). With an RTX 5080 as the output card and
+// the game held at 38 by the panel, it held almost nothing (the ceiling stayed at 118, above the game's 114), and the
+// tearing at the bottom of the picture came all the same: the 122 on the counter is the GENERATED frames bunching up,
+// and their timing is frame generation's (Streamline's), not this program's - no wait here can promise it. The one way
+// that does is V-Sync (the panel's, or the driver's for mgpu_host.exe; 2026-12-11: no frame slipped, at a cost in
+// latency). So the switch and its ceiling are gone from the panel; HostEven / HostCeiling in an older mgpu.ini are not
+// read; the code below stays, held off, and the log still counts the generated frames that slipped.
+bool g_even_enable = false;
 // V-SYNC (2026-12-05, the same day). With the wait above in place and working (11362 of 59697 frames held, the calls
 // never closer than 25.126 ms) the figure still reached 122 with tearing now and then. Two things were left: frames more
 // than the longest wait too soon (5 ms then: after one slow frame the next comes that much sooner), and the pacing of
@@ -920,9 +988,7 @@ bool CamLoad()
             while (fgets(line, sizeof line, f) != nullptr)
             {
                 if (strncmp(line, "camera=", 7) == 0) on = atoi(line + 7) != 0;
-                else if (strncmp(line, "even=", 5) == 0) g_even_enable = atoi(line + 5) != 0;
                 else if (strncmp(line, "vsync=", 6) == 0) g_vsync = atoi(line + 6) != 0;
-                else if (strncmp(line, "ceiling=", 8) == 0) g_even_fps100 = atoi(line + 8);
                 else if (strncmp(line, "relay=", 6) == 0) g_nr = atoi(line + 6) != 0;
                 else if (strncmp(line, "relay_white=", 12) == 0) g_nr_white = atoi(line + 12);
                 else if (strncmp(line, "tonemap=", 8) == 0) g_tm = atoi(line + 8) != 0;
@@ -934,14 +1000,16 @@ bool CamLoad()
     else
     {
         on = IniGet(L"HostCamera", 1) != 0;
-        g_even_enable = IniGet(L"HostEven", g_even_enable ? 1 : 0) != 0;
         g_vsync = IniGet(L"HostVsync", g_vsync ? 1 : 0) != 0;
-        g_even_fps100 = IniGet(L"HostCeiling", 0);
         g_nr = IniGet(L"HostRelay", g_nr ? 1 : 0) != 0;
         g_nr_white = IniGet(L"HostRelayWhite", 200);
         g_tm = IniGet(L"HostToneMap", g_tm ? 1 : 0) != 0;
         g_menu_fg = IniGet(L"HostMenuFg", 1) != 0;   // absent (a file from before 2026-12-05): on
         g_hl_enable = IniGet(L"HostHudLess", 1) != 0;
+        g_hud_edge = IniGet(L"HostHudEdge", 0);
+        if (g_hud_edge < 0) g_hud_edge = 0;
+        if (g_hud_edge > 50) g_hud_edge = 50;
+        g_hud_edge_show = IniGet(L"HostHudEdgeShow", 0) != 0;
     }
     // The 2 pixels around the HUD are part of the HUD switch now (2026-12-09, asked for: fewer HUD switches): always
     // with the layer way. The old key HostUiShadow is not read any more (0 in every file the panel wrote);
@@ -975,14 +1043,13 @@ bool CamLoad()
 void CamSave(bool on)
 {
     IniSet(L"HostCamera", on ? 1 : 0);
-    IniSet(L"HostEven", g_even_enable ? 1 : 0);
     IniSet(L"HostVsync", g_vsync ? 1 : 0);
-    IniSet(L"HostCeiling", g_even_fps100);
     IniSet(L"HostRelay", g_nr ? 1 : 0);
     IniSet(L"HostRelayWhite", g_nr_white);
     IniSet(L"HostToneMap", g_tm ? 1 : 0);
     IniSet(L"HostMenuFg", g_menu_fg ? 1 : 0);
     IniSet(L"HostHudLess", g_hl_enable ? 1 : 0);
+    IniSet(L"HostHudEdge", g_hud_edge);
     IniSet(L"HostMenuFps", g_menu_hold);
     IniSet(L"HostHudFind", g_hud_find ? 1 : 0);
     IniSet(L"HostSdrHdr", g_sdrhdr_want ? 1 : 0);
@@ -1360,29 +1427,13 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             }
             ImGui::TextDisabled("메뉴에서 키가 계속 눌리면 올리고, 메뉴가 끊기면 내리세요.");
         }
-        bool even = g_even_enable;
-        if (ImGui::Checkbox("디스플레이 주사율을 넘지 않기 (일찍 온 프레임은 기다림)", &even)) { g_even_enable = even; CamSave(g_cam_enable); }
-        if (g_even_enable && g_tab_refresh != 0u)
-        {
-            static bool cap_drag = false;
-            static int cap = 118;
-            const int hz = static_cast<int>(g_tab_refresh);
-            if (!cap_drag) cap = g_even_fps100 > 0 ? (g_even_fps100 + 50) / 100 : hz * 59 / 60;
-            ImGui::SliderInt("화면 최대 fps", &cap, hz * 8 / 10, hz);
-            cap_drag = ImGui::IsItemActive();
-            if (ImGui::IsItemDeactivatedAfterEdit()) { g_even_fps100 = (cap < hz * 8 / 10 ? hz * 8 / 10 : (cap > hz ? hz : cap)) * 100; CamSave(g_cam_enable); }
-        }
-        if (!g_even_enable) ImGui::TextDisabled("꺼짐: 주사율을 넘으면 테어링이 생길 수 있습니다.");
-        else if (g_even_state == 1)
-            ImGui::Text("최소 간격 %.2f ms (게임 %.2f fps 이하). 최근 %u프레임: 일찍 옴 %u, 기다림 %u (평균 %.2f ms), 건너뜀 %u",
-                        g_even_min_ms, g_even_room_fps, g_even_frames_n, g_even_early_n, g_even_held_n, g_even_mean_ms, g_even_dropped_n);
-        else if (g_even_state == 2)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "동작 안 함: 게임 프레임이 %.2f fps 이하여야 합니다.", g_even_room_fps);
-        else ImGui::TextDisabled("배수와 주사율을 확인하는 중입니다.");
         bool vs = g_vsync;
-        if (ImGui::Checkbox("수직동기화 (주사율보다 빨라도 테어링 없음)", &vs)) { g_vsync = vs; CamSave(g_cam_enable); }
-        ImGui::TextDisabled("VRR에서는 주사율 아래에 영향이 없습니다.");
+        if (ImGui::Checkbox("수직동기화 (테어링 없음)", &vs)) { g_vsync = vs; CamSave(g_cam_enable); }
+        ImGui::TextDisabled("프레임 생성과 같이 쓰면 지연이 늘 수 있습니다.");
     }
+
+    if (g_ngx_copies > 1u)   // see THE NGX CORE ALREADY HERE FIRST
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "NVIDIA NGX가 %u벌 올라와 있습니다. 프레임 생성이 안 되면 드라이버를 클린 설치해 보세요.", g_ngx_copies);
 
     ImGui::SeparatorText("SDR 게임을 HDR로 출력");
     {   // SDR GAME, HDR OUT (2026-12-08)
@@ -1451,6 +1502,13 @@ void DrawLinkTab(reshade::api::effect_runtime *)
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 레이어가 화면의 %.0f%%를 덮습니다 (메뉴면 정상).", g_hl_share * 100.0);
         else ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "쓰지 않음: 화면과 %.0f%%가 다릅니다 (메뉴면 정상).", g_hl_share * 100.0);
         ImGui::TextDisabled("DLSS 5는 HUD를 뺀 화면에 적용됩니다.");
+        {   // see HUD EDGES
+            int e = g_hud_edge;
+            ImGui::SetNextItemWidth(220.0f);
+            if (ImGui::SliderInt("HUD 경계 여유 (픽셀)", &e, 0, 50)) { g_hud_edge = e; CamSave(g_cam_enable); }
+            ImGui::TextDisabled("HUD 테두리 잔상이 남으면 올려 보세요. 0은 끔. 너무 넓히면 HUD 주변 배경이 끊겨 보입니다.");
+            ImGui::TextDisabled("HUD 없는 화면을 쓰는 게임(붉은사막 등)에만 적용됩니다. 4픽셀 단위로 적용됩니다.");
+        }
         // THE HUD REGION IN TILES: no switch of its own any more (2026-12-09), one line while it is followed
         if (g_hl_tiles && g_tile_state == 2)
             ImGui::TextDisabled("HUD가 있는 부분만 받는 중: %u / %u칸, %.1f MB (전체 %.1f MB)", g_tile_act, g_tile_total,
@@ -1993,6 +2051,64 @@ struct Nr
 //         result, and the frame shown = that result where the frame equals the HUD-less picture, the frame itself
 //         where they differ (the HUD) - so DLSS 5 never works on the HUD, and frame generation's two pictures differ
 //         by the HUD alone. A HUD drawn see-through shows the frame there, without DLSS 5 under it.
+// ---- HUD EDGES (2026-12-13) ----
+// With the HUD-less frame frame generation finds the HUD itself, from where the two pictures differ. The edges of
+// every HUD mark (anti-aliasing, a soft shadow or glow) differ only a little: told as scene, they were moved with it -
+// a trail around every letter and the minimap (Crimson Desert, the user's report). With the panel's "HUD 경계 여유"
+// above 0, frame generation is told the HUD a second way beside the HUD-less colour: UI colour and alpha (BufferType
+// 23), the HUD as these two pictures say it widened by that many pixels - there frame generation shows the newest
+// frame's own pixels. Made on the GPU in four steps (kHlEdge): which 4x4 blocks differ at all (mark), that widened
+// across and then down (blocks: the pixels rounded up to 4), and the UI colour and alpha at full size (the frame's own
+// colour where the widened HUD is). The 4K frame is read once; the widening works on a picture 16 times smaller.
+const char kHlEdge[] = R"(
+Texture2D<float4> gCol : register(t0);
+Texture2D<float4> gHl : register(t1);
+RWTexture2D<float4> gUio : register(u3);
+RWTexture2D<uint> gMa : register(u4);
+RWTexture2D<uint> gMb : register(u5);
+RWTexture2D<float4> gShow : register(u6);
+cbuffer params : register(b0) { uint w; uint h; float thr; uint mode; uint cols; uint r; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint qw = (w + 3u) >> 2, qh = (h + 3u) >> 2;
+    if (mode == 4u)
+    {
+        if (id.x >= qw || id.y >= qh) return;
+        uint m = 0u;
+        [unroll] for (uint y = 0u; y < 4u; ++y)
+        [unroll] for (uint x = 0u; x < 4u; ++x)
+        {
+            const int3 q = int3(min(id.x * 4u + x, w - 1u), min(id.y * 4u + y, h - 1u), 0);
+            if (any(abs(gCol.Load(q).rgb - gHl.Load(q).rgb) > thr)) m = 1u;
+        }
+        gMa[id.xy] = m;
+    }
+    else if (mode == 5u)
+    {
+        if (id.x >= qw || id.y >= qh) return;
+        uint m = 0u;
+        for (int d = -int(r); d <= int(r); ++d) m |= gMa[uint2(uint(clamp(int(id.x) + d, 0, int(qw) - 1)), id.y)];
+        gMb[id.xy] = m;
+    }
+    else if (mode == 6u)
+    {
+        if (id.x >= qw || id.y >= qh) return;
+        uint m = 0u;
+        for (int d = -int(r); d <= int(r); ++d) m |= gMb[uint2(id.x, uint(clamp(int(id.y) + d, 0, int(qh) - 1)))];
+        gMa[id.xy] = m;
+    }
+    else
+    {
+        if (id.x >= w || id.y >= h) return;
+        const float a = gMa[id.xy >> 2] != 0u ? 1.0 : 0.0;
+        const float3 c = gCol.Load(int3(id.xy, 0)).rgb;
+        gUio[id.xy] = float4(c * a, a);
+        // a test (HostHudEdgeShow; cols = 1 here): the picture with the widened HUD tinted magenta, for the back buffer
+        if (cols == 1u) gShow[id.xy] = float4(lerp(c, float3(0.58, 0.0, 0.58), a * 0.6), 1.0);
+    }
+}
+)";
 const char kHl[] = R"(
 Texture2D<float4> gCol : register(t0);
 Texture2D<float4> gHl : register(t1);
@@ -2066,9 +2182,13 @@ struct Hl
 {
     Ptr<ID3D12Resource> hlo, cnt, zero, rb;
     Ptr<ID3D12Resource> uio;   // THE UI LAYER: UI colour and alpha for frame generation (R16G16B16A16_UNORM: an alpha of 16 bits)
+    Ptr<ID3D12Resource> ma, mb;              // see HUD EDGES: the blocks that differ (R32_UINT, a quarter of the size each way)
+    Ptr<ID3D12Resource> showt;               // a test (HostHudEdgeShow): the picture with the widened HUD tinted (rests as a copy's source)
+    bool show_ok = false;
     Ptr<ID3D12DescriptorHeap> heap;
     Ptr<ID3D12RootSignature> signature;
-    Ptr<ID3D12PipelineState> pso;
+    Ptr<ID3D12PipelineState> pso, pso_edge;
+    bool edge_ok = false;
     UINT step = 0, w = 0, h = 0;
     // THE HUD REGION IN TILES: tiles in a row and all of them (0 = this frame size has more than the header's words
     // hold: not counted); the counter holds the frame's count, then one per tile.
@@ -2121,7 +2241,7 @@ struct Hl
         if (FAILED(device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                    IID_PPV_ARGS(rb.put())))) return false;
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 12; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 15; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(heap.put())))) return false;
         step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         for (UINT k = 0; k < 4u; ++k)
@@ -2142,6 +2262,29 @@ struct Hl
             uio->SetName(L"mgpu_host: the UI layer (colour and alpha)");
             device->CreateUnorderedAccessView(uio.get(), nullptr, nullptr, at(11));
         }
+        {   // 12, 13: HUD EDGES' blocks (u4, u5); a view of nothing when they cannot be made (the step is then left out)
+            D3D12_RESOURCE_DESC md = td;
+            md.Width = (fw + 3u) / 4u; md.Height = (fh + 3u) / 4u; md.Format = DXGI_FORMAT_R32_UINT;
+            const bool made = SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                        nullptr, IID_PPV_ARGS(ma.put()))) &&
+                              SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                        nullptr, IID_PPV_ARGS(mb.put())));
+            D3D12_UNORDERED_ACCESS_VIEW_DESC mv = {};
+            mv.Format = DXGI_FORMAT_R32_UINT; mv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(made ? ma.get() : nullptr, nullptr, &mv, at(12));
+            device->CreateUnorderedAccessView(made ? mb.get() : nullptr, nullptr, &mv, at(13));
+            edge_ok = made;
+            // 14: the test's picture (u6), only when asked for in the file; a view of nothing otherwise
+            D3D12_UNORDERED_ACCESS_VIEW_DESC sv = {};
+            sv.Format = format; sv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            show_ok = made && g_hud_edge_show &&
+                      SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                                                IID_PPV_ARGS(showt.put())));
+            device->CreateUnorderedAccessView(show_ok ? showt.get() : nullptr, nullptr, &sv, at(14));
+            if (g_hud_edge_show)
+                Log("HUD edges: TEST (HostHudEdgeShow) %s", show_ok ? "- the widened HUD is tinted magenta on the picture while it is used (DLSS 5 not shown then)"
+                                                                     : "asked for, but not possible with this picture");
+        }
         D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
         D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {};
         fs.Format = format;
@@ -2151,7 +2294,7 @@ struct Hl
         D3D12_DESCRIPTOR_RANGE ranges[3] = {};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors = 1; ranges[0].BaseShaderRegister = 0;
         ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[1].NumDescriptors = 1; ranges[1].BaseShaderRegister = 1;
-        ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[2].NumDescriptors = 4; ranges[2].BaseShaderRegister = 0;
+        ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[2].NumDescriptors = 7; ranges[2].BaseShaderRegister = 0;
         D3D12_ROOT_PARAMETER root[4] = {};
         for (int i = 0; i < 3; ++i)
         {
@@ -2160,7 +2303,7 @@ struct Hl
             root[i].DescriptorTable.pDescriptorRanges = &ranges[i];
         }
         root[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        root[3].Constants.Num32BitValues = 5;
+        root[3].Constants.Num32BitValues = 6;
         D3D12_ROOT_SIGNATURE_DESC rd = {};
         rd.NumParameters = 4; rd.pParameters = root;
         Ptr<ID3DBlob> blob, errors;
@@ -2176,6 +2319,22 @@ struct Hl
         pd.pRootSignature = signature.get();
         pd.CS.pShaderBytecode = code->GetBufferPointer(); pd.CS.BytecodeLength = code->GetBufferSize();
         if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(pso.put())))) return false;
+        if (edge_ok)
+        {   // see HUD EDGES: its own shader, the same root signature; without it the step is left out
+            Ptr<ID3DBlob> ecode, eerr;
+            if (FAILED(D3DCompile(kHlEdge, sizeof(kHlEdge) - 1, "hudedge", nullptr, nullptr, "main", "cs_5_0", 0, 0, ecode.put(), eerr.put())))
+            {
+                if (eerr.get() != nullptr) Log("HUD edges: its shader did not compile: %.400s", static_cast<const char *>(eerr->GetBufferPointer()));
+                edge_ok = false;
+            }
+            else
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC ed = pd;
+                ed.CS.pShaderBytecode = ecode->GetBufferPointer(); ed.CS.BytecodeLength = ecode->GetBufferSize();
+                edge_ok = SUCCEEDED(device->CreateComputePipelineState(&ed, IID_PPV_ARGS(pso_edge.put())));
+            }
+            if (!edge_ok) Log("HUD edges: not available (the step could not be made)");
+        }
         ok = true;
         return true;
     }
@@ -2186,12 +2345,12 @@ struct Hl
         vd.Format = fmt; vd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         device->CreateUnorderedAccessView(fin, nullptr, fin != nullptr ? nullptr : &vd, at(10));
     }
-    void run(ID3D12GraphicsCommandList *list, UINT k, UINT mode)
+    void run(ID3D12GraphicsCommandList *list, UINT k, UINT mode, UINT r = 0u, UINT gx = 0u, UINT gy = 0u, UINT c5 = ~0u)
     {
         ID3D12DescriptorHeap *heaps[] = { heap.get() };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(signature.get());
-        list->SetPipelineState(pso.get());
+        list->SetPipelineState(mode >= 4u ? pso_edge.get() : pso.get());
         const D3D12_GPU_DESCRIPTOR_HANDLE start = heap->GetGPUDescriptorHandleForHeapStart();
         D3D12_GPU_DESCRIPTOR_HANDLE a = start, b = start, c = start;
         a.ptr += static_cast<UINT64>(k) * step;
@@ -2201,10 +2360,42 @@ struct Hl
         list->SetComputeRootDescriptorTable(1, b);
         list->SetComputeRootDescriptorTable(2, c);
         const float thr = 2.5f / 1023.0f;   // a 10-bit step and a half: the same picture copied is equal to the bit
-        UINT constants[5] = { w, h, 0u, mode, tcols };
+        UINT constants[6] = { w, h, 0u, mode, c5 != ~0u ? c5 : tcols, r };
         memcpy(&constants[2], &thr, sizeof thr);
-        list->SetComputeRoot32BitConstants(3, 5, constants, 0);
-        list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        list->SetComputeRoot32BitConstants(3, 6, constants, 0);
+        if (gx == 0u) { gx = w; gy = h; }
+        list->Dispatch((gx + 7) / 8, (gy + 7) / 8, 1);
+    }
+    // see HUD EDGES: UI colour and alpha into uio, the HUD (where set k's frame and its HUD-less frame differ) widened
+    // by px pixels (rounded up to 4). Set k's two pictures readable (as after in()); uio rests readable.
+    void edge(ID3D12GraphicsCommandList *list, UINT k, UINT px)
+    {
+        const D3D12_RESOURCE_STATES kRd = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        const UINT qw = (w + 3u) / 4u, qh = (h + 3u) / 4u, r = (px + 3u) / 4u;
+        D3D12_RESOURCE_BARRIER u[2] = {};
+        u[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u[0].UAV.pResource = ma.get();
+        u[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u[1].UAV.pResource = mb.get();
+        const D3D12_RESOURCE_BARRIER b0 = Transition(uio.get(), kRd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b0);
+        run(list, k, 4u, r, qw, qh);
+        list->ResourceBarrier(2, u);
+        run(list, k, 5u, r, qw, qh);
+        list->ResourceBarrier(2, u);
+        run(list, k, 6u, r, qw, qh);
+        list->ResourceBarrier(2, u);
+        if (show_ok)
+        {
+            const D3D12_RESOURCE_BARRIER s0 = Transition(showt.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &s0);
+        }
+        run(list, k, 7u, r, 0u, 0u, show_ok ? 1u : 0u);
+        const D3D12_RESOURCE_BARRIER b1 = Transition(uio.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd);
+        list->ResourceBarrier(1, &b1);
+        if (show_ok)
+        {
+            const D3D12_RESOURCE_BARRIER s1 = Transition(showt.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1, &s1);
+        }
     }
     // The count the last in() left in the readback buffer (its frame is finished), as a share of the frame; -1 = none.
     double share()
@@ -3646,10 +3837,13 @@ int main(int argc, char **argv)
     bool fg_ok = false;
     if (fg_inputs)
     {
+        const bool ngx_was_here = GetModuleHandleW(L"_nvngx.dll") != nullptr;
         HMODULE ngx = LoadNgxCore();
         if (ngx == nullptr) Log("no _nvngx.dll (the NVIDIA driver's NGX core): no frame generation inputs");
         else
         {
+            Log("the NGX core: %ls (%s)", ModulePath(ngx).c_str(),
+                ngx_was_here ? "the copy already loaded in this process" : "loaded here, from the registry's path - none was loaded yet");
             const auto init = reinterpret_cast<InitProjectFn>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_Init_ProjectID"));
             const auto capabilities = reinterpret_cast<ParamsFn>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
             const auto allocate = reinterpret_cast<ParamsFn>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_AllocateParameters"));
@@ -4316,6 +4510,7 @@ int main(int argc, char **argv)
             bool nr_shown = false;   // see A GAME ADD-ON'S DLSS 5 ...: this frame goes to the back buffer from nr.fin
             bool tm_shown = false;   // see AFTER TONE MAP: and pq and pqb are part of it
             bool hl_now = false, hl_in = false;   // see THE HUD-LESS FRAME: used this frame / h<k> made readable
+            bool edge_now = false;                // see HUD EDGES: UI colour and alpha told beside the HUD-less colour
             bool ui_now = false;                  // THE UI LAYER: the HUD layer goes to frame generation this frame
             bool find_now = false;                // THE HUD, FOUND BY WHAT STAYS ON THE SCREEN: it is told this frame
             tm.poll(device.get());
@@ -4447,6 +4642,8 @@ int main(int argc, char **argv)
                     }
                     hl_now = sh >= 0.0 && sh < 0.35 && !(g_nr && g_nr_state == 1 && !hl.comp_ok);
                     if (hl_now) { ++g_hl_used_n; g_hl_state = 2; }
+                    edge_now = hl_now && g_hud_edge > 0 && hl.edge_ok;   // see HUD EDGES
+                    if (edge_now) hl.edge(list.get(), k, static_cast<UINT>(g_hud_edge));
                     else if (sh >= 0.35) { ++g_hl_refused_n; g_hl_state = 3; }
                 }
                 if (ui_now != ui_was && fresh)
@@ -4599,9 +4796,26 @@ int main(int argc, char **argv)
                 g_hl_tag_type = ui_now ? 23u : 2u;
                 g_hl_tag_fmt = ui_now ? static_cast<unsigned>(DXGI_FORMAT_R16G16B16A16_UNORM) : hdr->color_fmt;
                 g_hl_tag_on = (hl_now || ui_now) ? 1 : 0;   // see THE HUD-LESS FRAME / THE UI LAYER: the add-on's tags get one more
+                g_hl_tag2_res = (edge_now && !ui_now) ? hl.uio.get() : nullptr;   // see HUD EDGES: and one more
+                {
+                    static int edge_was = -1;
+                    const int e = edge_now ? g_hud_edge : 0;
+                    if (fresh && e != edge_was)
+                    {
+                        static unsigned edge_lines = 0;
+                        if (edge_lines < 40u)
+                        {
+                            ++edge_lines;
+                            if (e > 0) Log("HUD edges: the HUD widened by %d pixels (in blocks of 4: %u) is told as UI colour and alpha beside the HUD-less colour", e, (static_cast<unsigned>(e) + 3u) / 4u * 4u);
+                            else Log("HUD edges: off now");
+                        }
+                        edge_was = e;
+                    }
+                }
                 if (find_now)
                 {   // THE HUD, FOUND BY WHAT STAYS ON THE SCREEN: UI colour and alpha, made at the frame's end (compose)
                     g_hl_tag_res = find.uio.get();
+                    g_hl_tag2_res = nullptr;
                     g_hl_tag_type = 23u;
                     g_hl_tag_fmt = static_cast<unsigned>(DXGI_FORMAT_R16G16B16A16_UNORM);
                     g_hl_tag_on = 1;
@@ -4609,6 +4823,7 @@ int main(int argc, char **argv)
                 const NVSDK_NGX_Result r = evaluate(list.get(), dlss, params, nullptr);
                 g_cam_use = 0;
                 g_hl_tag_on = 0;
+                g_hl_tag2_res = nullptr;
                 // see AFTER TONE MAP: step 2 and step 1, after the stand-in so that the add-on has this frame's guides
                 const bool tm_on = g_tm && g_tm_state == 2;
                 if (tm_on != tm_was)
@@ -4716,6 +4931,7 @@ int main(int argc, char **argv)
                     list->CopyResource(backbuffer.get(), find.show.get());
                 }
             }
+            if (edge_now && hl.show_ok) list->CopyResource(backbuffer.get(), hl.showt.get());   // the HUD EDGES test (HostHudEdgeShow)
             osd.record(list.get(), backbuffer.get(), width, height, hdr->osd_corner, k);
             D3D12_RESOURCE_BARRIER end[] = {
                 Transition(backbuffer.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
@@ -5171,7 +5387,12 @@ int main(int argc, char **argv)
                 if (g_even_state != even_state_said || even_early != 0u || even_more != 0u || even_less != 0u || even_dropped != 0u)
                 {
                     even_state_said = g_even_state;
-                    if (g_even_state == 3) Log("pacing: switched off in the panel, frames are shown as they come");
+                    if (g_even_state == 3)
+                    {   // see NEVER FASTER THAN THE DISPLAY: taken out; what is left to say is the generated frames that slipped
+                        if (even_more != 0u || even_less != 0u)
+                            Log("pacing: frames with more than x%u on the display %u, with fewer %u (generated frames that slipped into the next "
+                                "frame's time; frame generation's own timing) | V-Sync %s", mult_steady, even_more, even_less, g_vsync ? "on" : "off");
+                    }
                     else if (g_even_state == 0) Log("pacing: not yet (frame generation's multiplier or the display's rate is not known)");
                     else
                         Log("pacing: x%u on %u Hz, at most %.1f on the display: frames at least %.3f ms apart (the game at %.2f fps or below) | %s | "
@@ -5189,6 +5410,21 @@ int main(int argc, char **argv)
                 even_sum = 0.0; even_max = 0.0;
             }
             const double secs = ms(t_report, t_wake) / 1000.0;
+            {   // see THE NGX CORE ALREADY HERE FIRST: two copies after all (one loaded after this program's) - said, once each time it changes
+                static unsigned copies_was = 1u;
+                std::wstring paths;
+                const unsigned copies = NgxCopies(&paths);
+                g_ngx_copies = copies;
+                if (copies != copies_was)
+                {
+                    copies_was = copies;
+                    if (copies > 1u)
+                        Log("WARNING: the NGX core is in this process %u times (%ls): frame generation may not see this program's DLSS calls. "
+                            "A driver folder left from an earlier install? Reinstalling the NVIDIA driver (clean install) usually leaves one.",
+                            copies, paths.c_str());
+                    else Log("the NGX core: one copy in this process again (%ls)", paths.c_str());
+                }
+            }
             Log("%.1f frames/s received and shown (own frames only) | game hand-over -> add-on record %.1f ms (max %.1f) -> published %.1f "
                 "-> this program woke %.1f -> its Present call %.1f | hand-over -> Present call %.1f ms (max %.1f) | hand-over -> GPU "
                 "finished the frame %.1f ms (max %.1f) | Present call took %.1f ms (max %.1f) | stand-in ok %llu failed %llu resets %llu, without the game's vectors (nothing moving) %llu | "

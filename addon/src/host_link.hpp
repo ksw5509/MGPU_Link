@@ -74,6 +74,12 @@ bool hudless_wanted();
 unsigned tonemap_crc_saved();          // 0: none kept
 bool tonemap_learn_wanted();
 bool tonemap_crc_save(unsigned crc);   // writes LinkTonemapCrc into mgpu.ini; false when it could not
+// THE UI LAYER'S FINAL PASS, LEARNED (2026-12-13): Cyberpunk 2077's update of 2026-12-11 changed the pixel shader of its
+// final pass (dllmain, hlfind::kUiComposite), the pass that lays the game's HUD layer over the scene. In a game with no
+// known way, once the tone mapping was looked for in vain, the add-on looks for that pass itself (dllmain, hlfind: ul_*)
+// and keeps it in mgpu.ini (LinkUiCrc). LinkTonemapLearn=0 stops this looking as well.
+unsigned ui_crc_saved();          // 0: none kept
+bool ui_crc_save(unsigned crc);   // writes LinkUiCrc into mgpu.ini; false when it could not
 // A way to the HUD-less picture is known in this game (dllmain: the tone mapping shader of Crimson Desert was created).
 // Asked at the arm: without one no region is laid out in the slot, so nothing extra crosses to the other card.
 void note_hl_source();

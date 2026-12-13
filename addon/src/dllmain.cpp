@@ -4792,6 +4792,15 @@ void slot_clear(std::atomic<uint64_t> *slots, const std::atomic<unsigned> &count
 //                  (the HUD layer is read by the final pass; the game's other R8G8B8A8 target goes to non-pixel only);
 //   when:          the final pass's pipeline bound - copied there, on that list, before its draw.
 const uint32_t kUiComposite = 0xDC2FD8BEu;
+// THE UI LAYER'S FINAL PASS, LEARNED (2026-12-13; host_link.hpp says why): the one found and kept in mgpu.ini counts like
+// the one above from the start of the next run.
+bool is_ui_composite(uint32_t crc)
+{
+    if (crc == 0u) return false;
+    if (crc == kUiComposite) return true;
+    const unsigned kept = mgpu::hostlink::ui_crc_saved();
+    return kept != 0u && crc == kept;
+}
 std::atomic<uint64_t> g_ui_pipe[8];
 std::atomic<unsigned> g_ui_pipe_n{0};
 std::atomic<uint64_t> g_ui_res{0};
@@ -4970,8 +4979,10 @@ void rec_line_locked(reshade::api::command_list *c, const std::string &what)
 }
 bool rec_on() { return g_rec.load(std::memory_order_relaxed) == 2; }
 void ui_take(reshade::api::command_list *cmd_list);
+void ul_draw(reshade::api::command_list *c);
 bool on_draw(reshade::api::command_list *c, uint32_t, uint32_t, uint32_t, uint32_t)
 {
+    ul_draw(c);   // see THE UI LAYER'S FINAL PASS, LEARNED (nothing waiting: one load)
     if (g_ui_pend_cmd.load(std::memory_order_relaxed) == reinterpret_cast<uint64_t>(c) && c != nullptr &&
         g_ui_pipe_n.load(std::memory_order_relaxed) == 0u && ui_auto_now())
     {   // THE UI LAYER, FOUND BY ITSELF: the draw after it was made readable on this list
@@ -5034,6 +5045,7 @@ std::unordered_map<uint32_t, learn_hit> g_learn_hits;
 std::atomic<int> g_learn{-1};          // -1 not decided yet, 0 off or done, 1 looking
 std::atomic<uint64_t> g_learn_from{0};
 unsigned g_learn_round = 0u;
+std::atomic<bool> g_tm_found{false};   // the tone mapping found in this run: the UI layer's final pass is not looked for
 bool learning()
 {
     int l = g_learn.load(std::memory_order_relaxed);
@@ -5146,6 +5158,7 @@ void learn_present(uint64_t f)
             for (uint64_t p : pipes) if (slot_put(g_pipe, g_pipe_n, p)) ++placed;
         }
         if (placed != 0u) mgpu::hostlink::note_hl_source();
+        g_tm_found.store(true, std::memory_order_relaxed);
         snprintf(l, sizeof l, "[MGPU][LINK] THE HUD-LESS FRAME, LEARNED: the game's tone mapping is the compute shader CRC-32 0x%08X "
                  "(its steps seen in %u of %u frames; the others: %s) - %s mgpu.ini (LinkTonemapCrc), %u pipeline(s) of it watched from now "
                  "on. The HUD-less frame is taken from the next start of the game, or of the output program.",
@@ -5161,6 +5174,188 @@ void learn_present(uint64_t f)
     }
     mgpu::diag::info(l);
     g_learn_from.store(f, std::memory_order_relaxed);
+}
+// ---- THE UI LAYER'S FINAL PASS, LEARNED (2026-12-13) ----
+// Cyberpunk 2077's update of 2026-12-11 changed the pixel shader of the pass that lays its HUD layer over the scene: the
+// CRC-32 above (kUiComposite) was never seen again, and the HUD layer was not taken. So, in a game with no known way and
+// once the tone mapping was looked for in vain (or not at all: the experimental search on), the step the HUD layer is
+// taken at is followed: a texture of the back buffer's size, 8 bits a channel with alpha, goes from RENDER_TARGET to a
+// pixel shader resource (the HUD layer done), and the first draw into the back buffer after it (the pass that reads it
+// and writes the picture) - its pixel shader is counted, once a frame. The shader counted in (nearly) every frame, and no
+// other half as often, is the final pass: kept in mgpu.ini (LinkUiCrc) for the next start, its pipelines watched from
+// now on. Nothing of the game's is changed. At most 3 rounds of 600 frames. LinkTonemapLearn=0: none of it.
+// Per list, without a lock (as g_uirt): whether it draws into the back buffer now, and its graphics pipeline bound now.
+struct ul_slot { std::atomic<uint64_t> key; std::atomic<unsigned> bb; std::atomic<uint64_t> pipe; };
+ul_slot g_ul_lists[1024];
+std::atomic<int> g_ul{-1};             // -1 not decided yet, 0 off or done, 1 looking
+std::atomic<uint64_t> g_ul_from{0};
+std::atomic<uint64_t> g_ul_armed{0};   // the frame (+1) a HUD layer was made readable in; 0 = none waiting
+std::atomic<uint64_t> g_ul_cmd{0};     // the list it was made readable on
+unsigned g_ul_round = 0u;
+std::mutex g_ul_mx;
+std::unordered_map<uint32_t, learn_hit> g_ul_hits;
+bool ui_learning()
+{
+    int l = g_ul.load(std::memory_order_relaxed);
+    if (l < 0)
+    {
+        l = (want() && mgpu::hostlink::tonemap_learn_wanted()) ? 1 : 0;
+        g_ul.store(l, std::memory_order_relaxed);
+    }
+    if (l == 0) return false;
+    // a way of the game's own is known (a tone mapping shader, a final pass), or the tone mapping is still looked for
+    return g_pipe_n.load(std::memory_order_relaxed) == 0u && g_ui_pipe_n.load(std::memory_order_relaxed) == 0u &&
+           !g_tm_found.load(std::memory_order_relaxed) && mgpu::hostlink::tonemap_crc_saved() == 0u && !learning();
+}
+ul_slot *ul_at(uint64_t k, bool make)
+{
+    if (k == 0ull) return nullptr;
+    const unsigned h = uirt_at(k);
+    for (unsigned i = 0u; i < 16u; ++i)
+    {
+        ul_slot &s = g_ul_lists[(h + i) & 1023u];
+        uint64_t have = s.key.load(std::memory_order_relaxed);
+        if (have == 0ull && make && s.key.compare_exchange_strong(have, k, std::memory_order_relaxed)) have = k;
+        if (have == k) return &s;
+        if (have == 0ull) return nullptr;
+    }
+    if (!make) return nullptr;
+    ul_slot &s = g_ul_lists[h & 1023u];
+    s.bb.store(0u, std::memory_order_relaxed);
+    s.pipe.store(0ull, std::memory_order_relaxed);
+    s.key.store(k, std::memory_order_relaxed);
+    return &s;
+}
+void ul_rt(reshade::api::command_list *c, reshade::api::resource_view v)
+{
+    if (c == nullptr || !ui_learning()) return;
+    uint64_t r = 0ull;
+    if (v.handle != 0)
+        if (reshade::api::device *dev = c->get_device()) r = dev->get_resource_from_view(v).handle;
+    // 1: the back buffer; 2: another texture of its size, not 8 bits a channel (a game whose final pass writes the picture
+    // there - Star Wars Jedi: Survivor's, see g_uirt - counted only on the list the HUD layer was made readable on)
+    unsigned bb = 0u;
+    if (r != 0ull)
+    {
+        for (int i = 0; i < 4; ++i) if (r == g_bb[i].load(std::memory_order_relaxed)) bb = 1u;
+        if (bb == 0u)
+        {
+            const unsigned fw = g_bb_w.load(std::memory_order_relaxed), fh = g_bb_h.load(std::memory_order_relaxed);
+            const reshade::api::resource_desc d = c->get_device()->get_resource_desc(reshade::api::resource{ r });
+            if (d.type == reshade::api::resource_type::texture_2d && d.texture.width == fw && d.texture.height == fh &&
+                !ui_fmt8(static_cast<unsigned>(d.texture.format))) bb = 2u;
+        }
+    }
+    if (ul_slot *s = ul_at(reinterpret_cast<uint64_t>(c), bb != 0u)) s->bb.store(bb, std::memory_order_relaxed);
+}
+void ul_pipe(reshade::api::command_list *c, uint64_t p)
+{
+    if (ul_slot *s = ul_at(reinterpret_cast<uint64_t>(c), true)) s->pipe.store(p, std::memory_order_relaxed);
+}
+void ul_reset(reshade::api::command_list *c)
+{
+    if (ul_slot *s = ul_at(reinterpret_cast<uint64_t>(c), false))
+    {
+        s->bb.store(0u, std::memory_order_relaxed);
+        s->pipe.store(0ull, std::memory_order_relaxed);
+    }
+}
+void ul_barrier(reshade::api::command_list *c, uint32_t count, const reshade::api::resource *res,
+                const reshade::api::resource_usage *was_s, const reshade::api::resource_usage *now_s)
+{
+    const unsigned fw = g_bb_w.load(std::memory_order_relaxed), fh = g_bb_h.load(std::memory_order_relaxed);
+    reshade::api::device *const dev = c->get_device();
+    if (fw == 0u || fh == 0u || dev == nullptr) return;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t was = static_cast<uint32_t>(was_s[i]), now = static_cast<uint32_t>(now_s[i]);
+        if ((was & static_cast<uint32_t>(reshade::api::resource_usage::render_target)) == 0u ||
+            (now & static_cast<uint32_t>(reshade::api::resource_usage::shader_resource_pixel)) == 0u || res[i].handle == 0) continue;
+        const reshade::api::resource_desc d = dev->get_resource_desc(res[i]);
+        if (d.type != reshade::api::resource_type::texture_2d || d.texture.width != fw || d.texture.height != fh) continue;
+        if (!ui_fmt8(static_cast<unsigned>(d.texture.format))) continue;
+        g_ul_cmd.store(reinterpret_cast<uint64_t>(c), std::memory_order_relaxed);
+        g_ul_armed.store(g_frame.load(std::memory_order_relaxed) + 1ull, std::memory_order_relaxed);
+        return;
+    }
+}
+// a draw: the first into the back buffer after a HUD layer was made readable (this frame or the one before), or the
+// first on that same list into another texture of the back buffer's size
+void ul_draw(reshade::api::command_list *c)
+{
+    const uint64_t armed = g_ul_armed.load(std::memory_order_relaxed);
+    if (armed == 0ull || c == nullptr) return;
+    const uint64_t now = g_frame.load(std::memory_order_relaxed);
+    ul_slot *s = ul_at(reinterpret_cast<uint64_t>(c), false);
+    if (s == nullptr) return;
+    const unsigned bb = s->bb.load(std::memory_order_relaxed);
+    if (bb == 0u || (bb == 2u && g_ul_cmd.load(std::memory_order_relaxed) != reinterpret_cast<uint64_t>(c))) return;
+    uint64_t want_armed = armed;
+    if (!g_ul_armed.compare_exchange_strong(want_armed, 0ull)) return;
+    if (armed < now) return;   // made readable two frames ago or before (armed is that frame + 1): not this pass's
+    const uint64_t p = s->pipe.load(std::memory_order_relaxed);
+    uint32_t ps = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_rec_mx);
+        auto it = g_pipe_crc.find(p);
+        if (it != g_pipe_crc.end()) ps = it->second[1];
+    }
+    if (ps == 0u) return;
+    std::lock_guard<std::mutex> lk(g_ul_mx);
+    learn_hit &h = g_ul_hits[ps];
+    if (h.frame != now) { h.frame = now; ++h.n; }
+}
+void ul_present(uint64_t f)
+{
+    uint64_t from = g_ul_from.load(std::memory_order_relaxed);
+    if (from == 0ull) { g_ul_from.store(f, std::memory_order_relaxed); return; }
+    if (f - from < 600ull) return;
+    std::vector<std::pair<unsigned, uint32_t>> seen;
+    {
+        std::lock_guard<std::mutex> lk(g_ul_mx);
+        for (const auto &h : g_ul_hits) seen.emplace_back(h.second.n, h.first);
+        g_ul_hits.clear();
+    }
+    std::sort(seen.begin(), seen.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    const unsigned frames = static_cast<unsigned>(f - from);
+    ++g_ul_round;
+    char top[200] = "none";
+    {
+        size_t at = 0;
+        for (size_t i = 0; i < seen.size() && i < 4u && at + 40 < sizeof top; ++i)
+            at += static_cast<size_t>(snprintf(top + at, sizeof top - at, "%s0x%08X in %u", i ? ", " : "", seen[i].second, seen[i].first));
+    }
+    const bool found = !seen.empty() && seen[0].first * 10u >= frames * 7u && (seen.size() < 2u || seen[1].first * 2u < seen[0].first);
+    char l[520];
+    if (found)
+    {
+        const uint32_t crc = seen[0].second;
+        const bool kept = mgpu::hostlink::ui_crc_save(crc);
+        unsigned placed = 0u;
+        {
+            std::vector<uint64_t> pipes;
+            {
+                std::lock_guard<std::mutex> lk(g_rec_mx);
+                for (const auto &p : g_pipe_crc) if (p.second[1] == crc) pipes.push_back(p.first);
+            }
+            for (uint64_t p : pipes) if (slot_put(g_ui_pipe, g_ui_pipe_n, p)) ++placed;
+        }
+        if (placed != 0u) mgpu::hostlink::note_hl_ui();
+        snprintf(l, sizeof l, "[MGPU][LINK] THE UI LAYER, LEARNED: the game's final pass is the pixel shader CRC-32 0x%08X "
+                 "(the first draw into the back buffer after the HUD layer, in %u of %u frames; the others: %s) - %s mgpu.ini (LinkUiCrc), "
+                 "%u pipeline(s) of it watched from now on. The HUD layer is taken from the next start of the game, or of the output program.",
+                 crc, seen[0].first, frames, top, kept ? "kept in" : "could NOT be written into", placed);
+        g_ul.store(0, std::memory_order_relaxed);
+    }
+    else
+    {
+        snprintf(l, sizeof l, "[MGPU][LINK] THE UI LAYER, LOOKING (round %u of 3): no pixel shader stands out as the pass that lays "
+                 "a HUD layer over the picture in %u frames (by shader: %s).%s", g_ul_round, frames, top,
+                 g_ul_round >= 3u ? " No more looking in this run." : "");
+        if (g_ul_round >= 3u) g_ul.store(0, std::memory_order_relaxed);
+    }
+    mgpu::diag::info(l);
+    g_ul_from.store(f, std::memory_order_relaxed);
 }
 void track_rt(reshade::api::command_list *c, uint32_t count, const reshade::api::resource_view *rtvs);
 void ui_take(reshade::api::command_list *cmd_list);
@@ -5193,6 +5388,7 @@ void on_reset_list(reshade::api::command_list *c)
     uint64_t me = reinterpret_cast<uint64_t>(c);
     if (me == 0ull) return;
     if (learning()) learn_reset(c);   // see THE TONE MAPPING SHADER, LEARNED
+    if (ui_learning()) ul_reset(c);   // see THE UI LAYER'S FINAL PASS, LEARNED
     if (g_ui_pend_cmd.load(std::memory_order_relaxed) == me)
     {
         g_ui_pend_cmd.compare_exchange_strong(me, 0ull);
@@ -5204,6 +5400,7 @@ void on_bind_rts(reshade::api::command_list *c, uint32_t count, const reshade::a
 {
     track_rt(c, count, rtvs);
     ui_auto_at_rt(c, (count != 0u && rtvs != nullptr) ? rtvs[0] : reshade::api::resource_view{ 0 });
+    ul_rt(c, (count != 0u && rtvs != nullptr) ? rtvs[0] : reshade::api::resource_view{ 0 });
     if (!rec_on() || rtvs == nullptr) return;
     reshade::api::device *dev = c->get_device();
     if (dev == nullptr) return;
@@ -5231,7 +5428,7 @@ void on_bind_rts(reshade::api::command_list *c, uint32_t count, const reshade::a
 bool on_begin_pass(reshade::api::command_list *c, uint32_t count, const reshade::api::render_pass_render_target_desc *rts,
                    const reshade::api::render_pass_depth_stencil_desc *, reshade::api::render_pass_flags)
 {
-    if (count != 0u && rts != nullptr) { const reshade::api::resource_view v = rts[0].view; track_rt(c, 1u, &v); ui_auto_at_rt(c, v); }
+    if (count != 0u && rts != nullptr) { const reshade::api::resource_view v = rts[0].view; track_rt(c, 1u, &v); ui_auto_at_rt(c, v); ul_rt(c, v); }
     if (!rec_on() || rts == nullptr) return false;
     reshade::api::device *dev = c->get_device();
     if (dev == nullptr) return false;
@@ -5321,7 +5518,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
             std::lock_guard<std::mutex> lk(g_rec_mx);
             if (g_pipe_crc.size() < 200000u) g_pipe_crc[pipeline.handle] = crc;
         }
-        if (crc[1] == kUiComposite)
+        if (is_ui_composite(crc[1]))
         {
             const bool placed = slot_put(g_ui_pipe, g_ui_pipe_n, pipeline.handle);
             if (placed) mgpu::hostlink::note_hl_ui();
@@ -5405,6 +5602,9 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
     if (cmd_list != nullptr && pipeline.handle != 0 &&
         (static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::pipeline_stage::compute_shader)) != 0u && learning())
         learn_bind(cmd_list, pipeline);   // see THE TONE MAPPING SHADER, LEARNED
+    if (cmd_list != nullptr && pipeline.handle != 0 &&
+        (static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::pipeline_stage::pixel_shader)) != 0u && ui_learning())
+        ul_pipe(cmd_list, pipeline.handle);   // see THE UI LAYER'S FINAL PASS, LEARNED
     const unsigned n = g_pipe_n.load(std::memory_order_acquire);
     if (n == 0u || cmd_list == nullptr || pipeline.handle == 0) return;
     if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::pipeline_stage::compute_shader)) == 0u) return;
@@ -5470,6 +5670,8 @@ void on_barrier(reshade::api::command_list *cmd_list, uint32_t count, const resh
     }
     if (cmd_list != nullptr && resources != nullptr && old_states != nullptr && new_states != nullptr && learning())
         learn_barrier(cmd_list, count, resources, old_states, new_states);   // see THE TONE MAPPING SHADER, LEARNED
+    if (cmd_list != nullptr && resources != nullptr && old_states != nullptr && new_states != nullptr && ui_learning())
+        ul_barrier(cmd_list, count, resources, old_states, new_states);   // see THE UI LAYER'S FINAL PASS, LEARNED
     if (g_armed_n.load(std::memory_order_acquire) == 0u || cmd_list == nullptr || resources == nullptr ||
         old_states == nullptr || new_states == nullptr) return;
     const uint64_t cmd = reinterpret_cast<uint64_t>(cmd_list);
@@ -5560,6 +5762,7 @@ void on_game_present(reshade::api::swapchain *chain)
 {
     const uint64_t f = g_frame.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     if (learning()) learn_present(f);   // see THE TONE MAPPING SHADER, LEARNED
+    if (ui_learning()) ul_present(f);   // see THE UI LAYER'S FINAL PASS, LEARNED
     if (chain != nullptr)
     {
         const uint32_t nb = chain->get_back_buffer_count();

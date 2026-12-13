@@ -596,12 +596,10 @@ bool ui_auto()
 // A game's own way (a known shader) wins; with none, the experimental search counts as the way, and it is a HUD layer.
 bool hl_is_ui() { return g_hl_ui.load(std::memory_order_relaxed) != 0 || (g_hl_source.load(std::memory_order_relaxed) == 0 && ui_auto()); }
 bool hl_source_known() { return g_hl_source.load(std::memory_order_relaxed) != 0 || ui_auto(); }
-unsigned tonemap_crc_saved()
+// A CRC-32 kept in mgpu.ini as 0x........ (LinkTonemapCrc, LinkUiCrc), read from the file once; 0 = none.
+static long long read_crc_key(const char *name)
 {
-    static std::atomic<long long> kept{-1};
-    long long k = kept.load(std::memory_order_relaxed);
-    if (k >= 0) return static_cast<unsigned>(k);
-    k = 0;
+    long long k = 0;
     wchar_t dir[MAX_PATH];
     if (module_dir(dir, MAX_PATH))
     {
@@ -616,14 +614,41 @@ unsigned tonemap_crc_saved()
             if (got <= mgpu::config::MAX_BYTES)
             {
                 buf[got] = '\0';
-                if (const char *x = mgpu::config::find(buf.data(), got, "LinkTonemapCrc"))
+                if (const char *x = mgpu::config::find(buf.data(), got, name))
                     k = static_cast<long long>(strtoul(x, nullptr, 0) & 0xFFFFFFFFul);
             }
         }
     }
+    return k;
+}
+static bool write_crc_key(const wchar_t *name, unsigned crc)
+{
+    wchar_t dir[MAX_PATH];
+    if (!module_dir(dir, MAX_PATH)) return false;
+    wchar_t path[MAX_PATH], val[16];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
+    _snwprintf_s(val, 16, _TRUNCATE, L"0x%08X", crc);
+    return WritePrivateProfileStringW(L"MGPU", name, val, path) != FALSE;
+}
+unsigned tonemap_crc_saved()
+{
+    static std::atomic<long long> kept{-1};
+    long long k = kept.load(std::memory_order_relaxed);
+    if (k >= 0) return static_cast<unsigned>(k);
+    k = read_crc_key("LinkTonemapCrc");
     kept.store(k, std::memory_order_relaxed);
     return static_cast<unsigned>(k);
 }
+unsigned ui_crc_saved()
+{
+    static std::atomic<long long> kept{-1};
+    long long k = kept.load(std::memory_order_relaxed);
+    if (k >= 0) return static_cast<unsigned>(k);
+    k = read_crc_key("LinkUiCrc");
+    kept.store(k, std::memory_order_relaxed);
+    return static_cast<unsigned>(k);
+}
+bool ui_crc_save(unsigned crc) { return write_crc_key(L"LinkUiCrc", crc); }
 bool tonemap_learn_wanted()
 {
     static std::atomic<int> key{-1};
@@ -631,15 +656,7 @@ bool tonemap_learn_wanted()
     if (k < 0) { k = read_one_key("LinkTonemapLearn", 1, 0, 1); key.store(k, std::memory_order_relaxed); }
     return k != 0 && hudless_wanted();
 }
-bool tonemap_crc_save(unsigned crc)
-{
-    wchar_t dir[MAX_PATH];
-    if (!module_dir(dir, MAX_PATH)) return false;
-    wchar_t path[MAX_PATH], val[16];
-    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
-    _snwprintf_s(val, 16, _TRUNCATE, L"0x%08X", crc);
-    return WritePrivateProfileStringW(L"MGPU", L"LinkTonemapCrc", val, path) != FALSE;
-}
+bool tonemap_crc_save(unsigned crc) { return write_crc_key(L"LinkTonemapCrc", crc); }
 bool hudless_wanted()
 {
     static std::atomic<int> key{-1};

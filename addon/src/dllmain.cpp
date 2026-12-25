@@ -4279,6 +4279,10 @@ static void u26_on_overlay(reshade::api::effect_runtime *runtime)
     if (rt != g_rt_bridge.load(std::memory_order_relaxed)) return;
     g_u26_rt_bridge.store(rt, std::memory_order_relaxed);
     const unsigned long long n_out = g_u26_n_out.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    // WITH THE OUTPUT PROGRAM (2026-12-13, the user's screenshot of the start: "66 fps / latency 21.1 ms (PC n/a)" in the
+    // corner of the game's logo): this window only stands in until the output program shows the picture, and that one
+    // draws the same display with its own numbers. Not drawn here then (HostLink=0, the bridge's own output: as before).
+    if (mgpu::hostlink::wanted()) return;
     u26_load();
     if (g_u26_loaded.load(std::memory_order_acquire) != 1) return;
 

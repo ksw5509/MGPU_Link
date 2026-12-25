@@ -11497,6 +11497,26 @@ namespace
     // R219-2: the text core. The panel's 16-bit colour power is a decimal, so
     // the writer takes the value as text; ini_write_int below formats an int
     // and calls this, so every int key is written byte for byte as before.
+    // THE FILE SHARED WITH THE OUTPUT PROGRAM (2026-12-13, Cyberpunk 2077): the output program writes the same mgpu.ini
+    // (its Host keys, with WritePrivateProfileString). One switch of the panel made both write at once: this side's read
+    // found the file being rewritten (nothing read), and the whole file was replaced by the one key it wrote - every other
+    // setting lost. Now: both sides write under one named mutex, and a file that exists but cannot be read whole is NOT
+    // written (the key is lost, the file is not).
+    struct MgpuIniLock   // see THE FILE SHARED WITH THE OUTPUT PROGRAM: one writer of mgpu.ini at a time, across both programs
+    {
+        HANDLE m = nullptr;
+        MgpuIniLock()
+        {
+            m = CreateMutexW(nullptr, FALSE, L"Local\\MGPU_Link_mgpu_ini");
+            if (m == nullptr) return;
+            const DWORD w = WaitForSingleObject(m, 3000);
+            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(m); m = nullptr; }
+        }
+        ~MgpuIniLock() { if (m != nullptr) { ReleaseMutex(m); CloseHandle(m); } }
+        MgpuIniLock(const MgpuIniLock &) = delete;
+        MgpuIniLock &operator=(const MgpuIniLock &) = delete;
+    };
+
     bool ini_write_text(const char *key, const char *value)
     {
         if (key == nullptr || key[0] == '\0' || value == nullptr) return false;
@@ -11514,14 +11534,35 @@ namespace
         char *out = (char *)calloc(1, CAP + 256);
         if (buf == nullptr || out == nullptr) { free(buf); free(out); return false; }
 
+        MgpuIniLock lock;
         size_t len = 0;
+        bool read_ok = false;
+        for (int attempt = 0; attempt < 20 && !read_ok; ++attempt)
         {
-            FILE *f = _wfopen(wp, L"rb");
-            if (f != nullptr)
+            if (attempt != 0) Sleep(25);
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fa))
             {
-                len = fread(buf, 1, CAP - 1, f);
-                fclose(f);
+                const DWORD e = GetLastError();
+                if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) { len = 0; read_ok = true; }   // no file: a new one
+                continue;
             }
+            const unsigned long long size = (static_cast<unsigned long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+            if (size == 0ull) { if (attempt >= 8) { len = 0; read_ok = true; } continue; }   // being rewritten - or really empty
+            FILE *f = _wfopen(wp, L"rb");
+            if (f == nullptr) continue;
+            len = fread(buf, 1, CAP - 1, f);
+            fclose(f);
+            read_ok = len != 0u && (len == size || len == CAP - 1);
+        }
+        if (!read_ok)
+        {
+            char l[300];
+            snprintf(l, sizeof l, "[MGPU][P7.2] mgpu.ini NOT written: %s=%s - the file could not be read whole (another program "
+                     "writing it?), so it was left as it is rather than replaced by this one key.", key, value);
+            mgpu::diag::error(l);
+            free(buf); free(out);
+            return false;
         }
         buf[len] = '\0';
 

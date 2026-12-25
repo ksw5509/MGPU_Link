@@ -682,7 +682,16 @@ unsigned TagWithHudLess(const void *tags, unsigned count, unsigned char *out, si
         unsigned type = 0;
         memcpy(&type, out + i * 64u + 40u, 4);
         if (memcmp(out + i * 64u + 8u, kTagGuid, 16) != 0) { ++g_hl_tag_odd; return 0u; }   // not 64 bytes apart: left alone
-        if (type == g_hl_tag_type) return 0u;                                                 // it has one already
+        if (type != g_hl_tag_type) continue;
+        // AN EMPTY ONE IS NONE (2026-12-24): MFG Unlock 1.13.0 tells a HUD-less colour with no texture in every call (1.12.2
+        // did not). Taken for "it has one already", it kept this program's own out: Crimson Desert's HUD-less frame would
+        // not have been told any more. An empty one gives its place up; one with a texture stays, as before.
+        const void *there = nullptr;
+        void *tex = nullptr;
+        memcpy(&there, out + i * 64u + 32u, 8);
+        if (there != nullptr && (!TagRead(static_cast<const unsigned char *>(there) + 40, &tex, 8) || tex != nullptr)) return 0u;
+        memmove(out + i * 64u, out + (i + 1u) * 64u, static_cast<size_t>(count - i - 1u) * 64u);
+        --count; --i;
     }
     // see HUD EDGES: the second, unless the add-on's own tags have one of its type
     bool second = g_hl_tag2_res != nullptr && g_hl_tag_type != 23u;
@@ -921,8 +930,27 @@ int IniGet(const wchar_t *key, int fallback)
 {
     return static_cast<int>(GetPrivateProfileIntW(L"MGPU", key, fallback, CamFile().c_str()));
 }
+// THE FILE SHARED WITH THE ADD-ON (2026-12-13, Cyberpunk 2077): the add-on writes the same mgpu.ini (its own keys, read,
+// changed and put back as a whole). One switch of the panel made both write at once, and the add-on's copy - read while
+// this side rewrote the file - replaced it with one key. Now both write under one named mutex (the add-on's
+// gpu1_context.cpp: MgpuIniLock, the same name).
+struct MgpuIniLock   // see THE FILE SHARED WITH THE OUTPUT PROGRAM: one writer of mgpu.ini at a time, across both programs
+{
+    HANDLE m = nullptr;
+    MgpuIniLock()
+    {
+        m = CreateMutexW(nullptr, FALSE, L"Local\\MGPU_Link_mgpu_ini");
+        if (m == nullptr) return;
+        const DWORD w = WaitForSingleObject(m, 3000);
+        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(m); m = nullptr; }
+    }
+    ~MgpuIniLock() { if (m != nullptr) { ReleaseMutex(m); CloseHandle(m); } }
+    MgpuIniLock(const MgpuIniLock &) = delete;
+    MgpuIniLock &operator=(const MgpuIniLock &) = delete;
+};
 void IniSet(const wchar_t *key, int value)
 {
+    MgpuIniLock lock;
     wchar_t text[16] = {};
     swprintf(text, 16, L"%d", value);
     WritePrivateProfileStringW(L"MGPU", key, text, CamFile().c_str());
@@ -1032,8 +1060,6 @@ bool CamLoad()
     // the HUD found by what stays on the screen (this program, HostHudFind). A file from before has only the first.
     g_hud_find = IniGet(L"HostHudFind", g_ui_auto ? 1 : 0) != 0;
     g_ptr_restore = IniGet(L"PtrRestore", 1) != 0;   // the add-on's own key as well
-    g_menu_hold = IniGet(L"HostMenuFps", 180);
-    if (g_menu_hold != 0 && (g_menu_hold < 30 || g_menu_hold > 480)) g_menu_hold = 180;
     if (g_even_fps100 < 2000 || g_even_fps100 > 100000) g_even_fps100 = 0;
     if (g_nr_white < 40 || g_nr_white > 1000) g_nr_white = 200;
     // the old file goes once its values can be read back from mgpu.ini
@@ -1042,6 +1068,7 @@ bool CamLoad()
 }
 void CamSave(bool on)
 {
+    MgpuIniLock lock;   // the whole set at once (the mutex is the same thread's again in each IniSet)
     IniSet(L"HostCamera", on ? 1 : 0);
     IniSet(L"HostVsync", g_vsync ? 1 : 0);
     IniSet(L"HostRelay", g_nr ? 1 : 0);
@@ -1050,7 +1077,6 @@ void CamSave(bool on)
     IniSet(L"HostMenuFg", g_menu_fg ? 1 : 0);
     IniSet(L"HostHudLess", g_hl_enable ? 1 : 0);
     IniSet(L"HostHudEdge", g_hud_edge);
-    IniSet(L"HostMenuFps", g_menu_hold);
     IniSet(L"HostHudFind", g_hud_find ? 1 : 0);
     IniSet(L"HostSdrHdr", g_sdrhdr_want ? 1 : 0);
     IniSet(L"HostSdrHdrLevel", g_sdrhdr_level);
@@ -1411,22 +1437,6 @@ void DrawLinkTab(reshade::api::effect_runtime *)
         else if (now != 0u) ImGui::Text("현재: 게임 %.2f fps", now / 100.0);
         else ImGui::TextUnformatted("현재: 게임 프레임 제한 없음");
         ImGui::TextDisabled("자동은 프레임 생성의 배수를 따릅니다.");
-        if (mode != 0)
-        {   // 2026-12-06: a menu's work is done a little each frame (Cyberpunk 2077): held low, keys act as if held and
-            // the save list fills slowly; not held at all, the game takes the cards and frames hardly get across
-            static bool mh_drag = false;
-            static int mh = 180;
-            if (!mh_drag) mh = g_menu_hold;
-            ImGui::SliderInt("메뉴 게임 fps (0 = 제한 없음)", &mh, 0, 300);
-            mh_drag = ImGui::IsItemActive();
-            if (ImGui::IsItemDeactivatedAfterEdit())
-            {
-                g_menu_hold = mh == 0 ? 0 : (mh < 30 ? 30 : mh);
-                g_menu_hold_dirty = true;
-                CamSave(g_cam_enable);
-            }
-            ImGui::TextDisabled("메뉴에서 키가 계속 눌리면 올리고, 메뉴가 끊기면 내리세요.");
-        }
         bool vs = g_vsync;
         if (ImGui::Checkbox("수직동기화 (테어링 없음)", &vs)) { g_vsync = vs; CamSave(g_cam_enable); }
         ImGui::TextDisabled("프레임 생성과 같이 쓰면 지연이 늘 수 있습니다.");
@@ -1762,7 +1772,10 @@ void SdrHdrLevels(float *white, float *peak)
 unsigned g_tile_act = 0, g_tile_total = 0, g_tile_bytes = 0, g_tile_state = 0, g_tile_whole = 0;
 static_assert(MGPU_LINK_TILE_PX == 128u, "the HUD-less shader takes a tile as 128 pixels (>> 7)");
 bool g_ptr_restore = true;       // the panel's switch (PtrRestore, the add-on's key): a pointer that jumps to the top left corner is put back
-int g_menu_hold = 180;           // the panel's menu rate (HostMenuFps): the game in a menu, fps; 0 = not held
+// The game in a menu, fps. Held low, keys act as if held there and the save list fills slowly; not held at all, the game
+// takes the cards and frames hardly get across (2026-12-06, Cyberpunk 2077). It had a slider (HostMenuFps); taken out on
+// 2026-12-25, asked for: moving it changed nothing to be seen. The key in older files is not read any more.
+int g_menu_hold = 180;
 bool g_menu_hold_dirty = true;   // to be told to the add-on (once at the start, and when moved)
 int g_hl_state = 0;              // 0 none this session, 1 waiting for one, 2 used, 3 not used: too much of it differs from the frame
 double g_hl_share = -1.0;        // the share of the frame's pixels that differ from it, last measured (-1 = not yet)
@@ -2130,7 +2143,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         float4 c = gCol.Load(q);
         float4 l = gHl.Load(q);
         const bool hud = any(abs(c.rgb - l.rgb) > thr);
-        if (mode == 2u || mode == 3u)
+        if (mode == 8u)
+        {   // see WHERE THE HUD STANDS: the count alone, of the layer as it came; marks of colour alone as well
+            const uint v = uint(round(l.r * 1023.0)) | (uint(round(l.g * 1023.0)) << 10) | (uint(round(l.b * 1023.0)) << 20) | (uint(round(l.a * 3.0)) << 30);
+            if ((v >> 24) != 0u || max(v & 255u, max((v >> 8) & 255u, (v >> 16) & 255u)) > 24u) InterlockedAdd(gs, 1u);
+        }
+        else if (mode == 2u || mode == 3u)
         {   // THE UI LAYER: h<k> holds the game's R8G8B8A8 HUD layer, byte for byte, in a texture of the frame's format
             // (R10G10B10A2): its alpha is the top byte of the 32 bits = the 2 bits of A and the top 6 of B. UI colour and
             // alpha for frame generation: the frame's own colour where the HUD is.
@@ -2178,8 +2196,311 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     }
 }
 )";
+// ---- WHERE THE HUD STANDS (2026-12-25; Cyberpunk 2077 alone; HostUiPlace=0 in mgpu.ini: as before) ----
+// "Ghosts at the crosshair, and marks like 1.7KM tremble when the view turns" - in v1.1.4 as well. Three kept frames of the game,
+// each with its HUD layer and the scene without the HUD, show what frame generation was told wrongly (red in the comparison: HUD it
+// was not told of, 37 percent of the HUD's strong pixels):
+//  1. The game bends its layer over the scene (a point at x, y from -1 to 1 comes to x (1 + 0.01 y y), y (1 + 0.09 x x)): up to 70
+//     pixels in the corners. The place was taken as it is in the layer, right in the middle and wrong for all the rest.
+//  2. The shadow of a mark reaches 3 pixels to the right and 2 down; 2 all around were taken, so the last column stayed in the scene
+//     and went with it: the dark ghost beside the crosshair. And marks of colour alone (no alpha) were not taken at all.
+//  3. The light the game lays around a mark (some 30 pixels, on a dark place far brighter than the scene) was left in the scene.
+// And a mark of the world (a distance, a door) goes over the screen with the scene; told as HUD it stood still for the pictures made
+// and jumped with the game's own, 39 times a second. It is told as scene now: it moves in every picture as what is behind it does.
+//  - A mark moves if what is marked around it is not where it was while the view turns (two frames on end); digits, a panel that
+//    comes up, the map that turns are none. One that points at something out of sight is held at the screen's end by the game: HUD.
+//  - The light: reckoned from the layer (each colour's share measured on kept frames), HUD where it is more than half of what
+//    is seen there. On a bright scene that is nowhere: no box that stands still around the crosshair.
+const char kPlace[] = R"(
+Texture2D<float4> gCol : register(t0);
+Texture2D<float4> gHl : register(t1);
+RWTexture2D<uint> gMa : register(u0);
+RWTexture2D<uint> gMb : register(u1);
+RWTexture2D<uint> gMc : register(u2);
+RWTexture2D<uint> gQt : register(u3);
+RWTexture2D<uint> gCl : register(u4);
+RWTexture2D<uint> gQa : register(u5);
+RWTexture2D<uint> gQb : register(u6);
+RWTexture2D<float4> gUio : register(u7);
+cbuffer params : register(b0) { uint w; uint h; uint mode; uint r; float kx; float ky; };
+// where in the layer the pixel p of the frame comes from
+int2 layer(float2 p)
+{
+    const float2 c = 0.5 * float2(w, h);
+    const float2 f = (p + 0.5 - c) / c;
+    float2 q = f;
+    [unroll] for (int i = 0; i < 3; ++i) q = float2(f.x / (1.0 + kx * q.y * q.y), f.y / (1.0 + ky * q.x * q.x));
+    return clamp(int2(q * c + c), int2(0, 0), int2(int(w) - 1, int(h) - 1));
+}
+// the layer's four bytes at the pixel p of the frame
+uint bytes(int2 p)
+{
+    const float4 n = gHl.Load(int3(layer(float2(p)), 0));
+    return uint(round(n.r * 1023.0)) | (uint(round(n.g * 1023.0)) << 10) | (uint(round(n.b * 1023.0)) << 20) | (uint(round(n.a * 3.0)) << 30);
+}
+// the same, and its faint letters too: colour with hardly a veil (they stayed in the scene and were turned with it)
+bool covers_faint(int2 p)
+{
+    const uint v = bytes(p);
+    return (v >> 24) >= 28u || max(v & 255u, max((v >> 8) & 255u, (v >> 16) & 255u)) > 24u;
+}
+// (gCl: 15: how long it still counts as moving; 16: something moved in the frame before; from bit 8: how far the scene went, in pixels, since the marks in this cell changed)
+bool goes(uint v) { return (v & 15u) != 0u && (v >> 8) < 160u; }
+// a mark up to 4 left and 3 up of q, or 2 right and 2 down: q is on it, or in its shadow (1: the HUD's, 65536: one that
+// goes with the scene; want: those there are at all around here)
+uint marked(int2 q, uint want)
+{
+    uint on = 0u;
+    [loop] for (int e = 0; e < 42 && on != want; ++e)
+    {
+        const int2 n = clamp(q + int2(e % 7 - 4, e / 7 - 3), int2(0, 0), int2(int(w) - 1, int(h) - 1));
+        on |= (gMa[uint2(n) >> 2] >> (uint(n.x & 3) + 4u * uint(n.y & 3))) & 0x10001u;
+    }
+    return on;
+}
+// three colours of 0..1 in one number, ten bits each of the square root (the light is faint)
+uint pack3(float3 v) { const float3 q = round(sqrt(saturate(v)) * 1023.0); return uint(q.x) | (uint(q.y) << 10) | (uint(q.z) << 20); }
+float3 unpack3(uint v) { const float3 q = float3(float(v & 1023u), float((v >> 10) & 1023u), float((v >> 20) & 1023u)) / 1023.0; return q * q; }
+float nits1(float v) { const float p = pow(saturate(v), 1.0 / 78.84375); return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125); }
+)"
+R"([numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint qw = (w + 3u) >> 2, qh = (h + 3u) >> 2;
+    if (mode != 17u && (id.x >= qw || id.y >= qh)) return;
+    if (mode == 15u)
+    {   // the pixels with the HUD on them, one bit each
+        uint bits = 0u;
+        [loop] for (uint i = 0u; i < 16u; ++i) if (covers_faint(int2(id.xy * 4u + uint2(i & 3u, i >> 2)))) bits |= 1u << i;
+        gMa[id.xy] = bits;
+    }
+    else if (mode == 16u)
+    {   // and those its shadow falls on
+        uint close = 0u;
+        [unroll] for (int b = 0; b < 9; ++b) close |= gMa[uint2(clamp(int2(id.xy) + int2(b % 3 - 1, b / 3 - 1), int2(0, 0), int2(int(qw) - 1, int(qh) - 1)))];
+        uint bits = 0u;
+        if (close != 0u)
+        {
+            const uint want = ((close & 0xFFFFu) != 0u ? 1u : 0u) | ((close >> 16) != 0u ? 0x10000u : 0u);
+            [loop] for (uint i = 0u; i < 16u; ++i) bits |= marked(int2(id.xy * 4u + uint2(i & 3u, i >> 2)), want) << i;
+        }
+        gMb[id.xy] = bits;
+    }
+    else if (mode == 21u)
+    {   // in each cell of 4 x 4 blocks, the pixels marked in this frame or the one before, and those in one of them alone
+        uint all_of = 0u, one_of = 0u, before = 0u;
+        [loop] for (uint i = 0u; i < 16u; ++i)
+        {
+            const uint2 q = id.xy * 4u + uint2(i & 3u, i >> 2);
+            const uint a = gMa[q], b = gMc[q];
+            all_of += countbits(a | b); one_of += countbits(a ^ b); before += countbits(b);
+        }
+        gQt[id.xy] = all_of | (one_of << 10) | (before << 20) | ((gCl[id.xy] >> 8) >= 160u ? 1u << 30 : 0u);   // bit 30: a proven panel
+    }
+    else if (mode == 22u)
+    {   // a mark moves if what is marked around it (15 x 11 cells, proven panels apart) is not where it was
+        uint all_of = 0u, one_of = 0u, had = 0u, sure = 0u, beside = 0u, full = 0u, panel = 0u;
+        float3 middle = float3(0.0, 0.0, 0.0);
+        [loop] for (int y = -5; y <= 5; ++y)
+        [loop] for (int x = -7; x <= 7; ++x)
+        {
+            const int2 q = int2(id.xy) + int2(x, y);
+            if (q.x >= 0 && q.y >= 0) { const uint v = gQt[uint2(q)]; if ((v >> 30) == 0u) { const float now_here = max(2.0 * float(v & 1023u) - float((v >> 10) & 1023u) - float((v >> 20) & 1023u), 0.0); middle += float3(float(q.x) * 16.0 + 8.0, float(q.y) * 16.0 + 8.0, 1.0) * now_here; } if ((v & 1023u) >= 250u) ++full; if ((v & 1048575u) >= 250u && (v & 1048575u) <= 256u) continue; if ((v >> 30) == 0u) { all_of += v & 1023u; one_of += (v >> 10) & 1023u; had += (v >> 20) & 1023u; } else { sure += v & 1023u; if ((v & 1023u) != 0u) ++panel; if (abs(x) <= 4 && abs(y) <= 4 && (v & 1023u) != 0u) ++beside; } }
+        }
+        // and once it moved it goes on doing so until 8 frames of a view that turns (r: 32768) have left it where it was: a
+        // mark that hardly moves for a frame must not change sides, it would blink (14:59)
+        const uint was = gCl[id.xy], left = was & 15u, own = gQt[id.xy], mine = own & 1023u, changed = (own >> 10) & 1023u, before = (own >> 20) & 1023u;
+        // A mark that goes with the scene goes in every frame, digits change once and a panel comes up once: it takes two frames
+        // after one another (16: there was a change in the one before). What only came up, with next to nothing gone from
+        // around it, did not move - unless the view turned so far that the place it came from is out of reach here: then once does, if it is not in a panel.
+        const uint px = (r >> 16) & 255u, came = all_of - had, gone = one_of - came;
+        const bool here = gone * 8u > came, moved = one_of * 4u > all_of;
+        // Nor is a drawing that turns within its frame a mark: with 14 cells and more filled whole around it (the map: 22 to 165, a
+        // distance: 2) it is a panel (18:31: a piece of the map was cut out).
+        // And a mark close to a panel or over it (3 of its cells and more within reach) stands still with it: the cells the two share cannot
+        // be told apart, and one half of "50M" stayed with the key while the other went on (20:02).
+        // Nor does one that points at something out of sight: the game holds it at the screen's end (its middle always 97 pixels of 3840 from the
+        // left, 92 of 2160 from the bottom, in the layer) and moves it along there, some other way than the scene goes, even against it. Taken
+        // along with the scene it was thrown back at each frame: it trembled (20:49).
+        bool at_end = false;
+        if (ky > 0.0 && middle.z > 40.0)
+        {
+            const int2 m = layer(float2(middle.x, middle.y) / middle.z);
+            const float2 in_by = float2(min(float(m.x), float(w) - float(m.x)) * 3840.0 / float(w), min(float(m.y), float(h) - float(m.y)) * 2160.0 / float(h));
+            at_end = in_by.x < 112.0 || in_by.y < 112.0;
+        }
+        const uint now = all_of <= 40u || full >= 14u || panel >= 3u || at_end ? 0u : moved ? (left != 0u || (here ? (was & 16u) != 0u : px >= 60u && sure < came) ? 24u : 16u)
+                       : left != 0u && (r & 32768u) != 0u && one_of * 16u < all_of ? left - 1u : left;
+        // A panel is told by its own cells: the scene went by for 160 pixels and more, and the marks in the cell stayed as they
+        // were (no mark that moves can do that, it is not that large). Then a mark that passes beside it or over it changes
+        // nothing (15:39: the keys at the lower left were torn by a distance beside them), and digits that change in it take only
+        // a little of the proof away, and only while the view turns (15:50: the rounds left would have been torn at every shot).
+        // The cell without any marks ends it. A cell that is full (the middle of an icon) shows no change whatever moves: it is no
+        // proof, neither here nor in the sums above (17:32: of a mark at the left edge the middle stayed, the rest went); it goes with
+        // the cells at its rim (beside: those of them that are proven).
+        uint still = was >> 8, lost = 0u;
+        if (mine == 0u) still = 0u;
+        else if (mine >= 250u && changed == 0u) still = beside != 0u ? 160u : 0u;
+        else if (still == 160u && changed != 0u) still = 0u;       // it was full and is not any more: its proof was not its own
+        else if (still >= 160u)
+        {   // (32: it lost its marks in the frame before as well - that is no digit, a mark that was at rest here goes away)
+            lost = (mine - changed) * 2u < before && px != 0u ? 32u : 0u;
+            still = min(still + px, 255u) - (lost == 0u ? 0u : (was & 32u) != 0u ? 64u : 4u);
+        }
+        else still = changed * 32u > mine ? 0u : min(still + px, 255u);
+        gCl[id.xy] = now | lost | (still << 8);
+    }
+    else if (mode == 23u)
+    {   // the marks are kept for the next frame, and those that move are told apart from here on (the upper sixteen bits)
+        const uint m = gMa[id.xy];
+        gMc[id.xy] = m;
+        if (m != 0u && goes(gCl[id.xy >> 2])) gMa[id.xy] = m << 16;
+    }
+    else if (mode == 18u)
+    {   // the layer as the frame shows it, a quarter of the size, in light; without the marks that go with the scene
+        float3 sum = float3(0.0, 0.0, 0.0);
+        [branch] if ((gMa[id.xy] & 0xFFFFu) != 0u)
+        {
+            [loop] for (uint i = 0u; i < 16u; ++i)
+            {
+                const uint v = bytes(int2(id.xy * 4u + uint2(i & 3u, i >> 2)));
+                sum += float3(pow(float(v & 255u) / 255.0, 2.2), pow(float((v >> 8) & 255u) / 255.0, 2.2), pow(float((v >> 16) & 255u) / 255.0, 2.2));
+            }
+        }
+        gQa[id.xy] = pack3(sum / 16.0);
+    }
+    else if (mode == 19u || mode == 20u)
+    {   // blurred by four of these pixels: across, then down
+        float3 sum = float3(0.0, 0.0, 0.0);
+        float n = 0.0;
+        [loop] for (int d = -11; d <= 11; ++d)
+        {
+            const float g = exp(-float(d * d) / 32.0);
+            const int2 q = clamp(int2(id.xy) + (mode == 19u ? int2(d, 0) : int2(0, d)), int2(0, 0), int2(int(qw) - 1, int(qh) - 1));
+            uint v;
+            if (mode == 19u) v = gQa[uint2(q)]; else v = gQb[uint2(q)];
+            sum += unpack3(v) * g; n += g;
+        }
+        if (mode == 19u) gQb[id.xy] = pack3(sum / n); else gQa[id.xy] = pack3(sum / n);
+    }
+    else if (mode == 17u)
+    {   // UI colour and alpha for frame generation: the frame's own colour where the HUD is
+        if (id.x >= w || id.y >= h) return;
+        const float3 c = gCol.Load(int3(id.xy, 0)).rgb;
+        const uint here = gMb[id.xy >> 2] >> ((id.x & 3u) + 4u * (id.y & 3u));
+        float al = (here & 1u) != 0u ? 1.0 : 0.0;
+        [branch] if (al == 0.0 && (here & 0x10000u) == 0u && (r & 1u) != 0u)
+        {   // beside it: its light, between the four nearest
+            const float2 at = (float2(id.xy) + 0.5) * 0.25 - 0.5, lo = floor(at), t = at - lo;
+            uint v[4];
+            uint some = 0u;
+            [unroll] for (int k = 0; k < 4; ++k)
+            {
+                v[k] = gQa[uint2(clamp(int2(lo) + int2(k & 1, k >> 1), int2(0, 0), int2(int(qw) - 1, int(qh) - 1)))];
+                some |= v[k];
+            }
+            [branch] if (some != 0u)
+            {
+                const float3 g = lerp(lerp(unpack3(v[0]), unpack3(v[1]), t.x), lerp(unpack3(v[2]), unpack3(v[3]), t.x), t.y);
+                const float both = min(g.x, g.y);
+                const float laid = g.x * 58.2 + both * 84.0 + g.y * 15.5 + g.z * 7.6;
+                if (laid > 0.3 && laid > 0.5 * (nits1(c.r) + nits1(c.g) + nits1(c.b))) al = 1.0;
+            }
+        }
+        gUio[id.xy] = float4(c * al, al);
+    }
+}
+)";
+struct UiPlace
+{
+    bool ok = false, light = false;            // light: the frame is HDR10, the light can be reckoned
+    UINT w = 0, h = 0, step = 0, view_px = 0;  // view_px: how far the view turned since the frame before, in pixels (200 at most; 0: not)
+    Ptr<ID3D12Resource> t[7];                  // ma, mb, mc, qt, cl, qa, qb: a quarter of the size, 32 bits; they stay UNORDERED_ACCESS
+    Ptr<ID3D12DescriptorHeap> heap;
+    Ptr<ID3D12RootSignature> signature;
+    Ptr<ID3D12PipelineState> pso;
+    bool init(ID3D12Device *d, UINT fw, UINT fh, UINT ring, ID3D12Resource *const *frames, ID3D12Resource *const *hls, ID3D12Resource *uio)
+    {
+        w = fw; h = fh;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = (fw + 3u) / 4u; td.Height = (fh + 3u) / 4u; td.DepthOrArraySize = 1; td.MipLevels = 1; td.Format = DXGI_FORMAT_R32_UINT; td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for (auto &x : t)
+            if (FAILED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(x.put())))) return false;
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 16; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(heap.put())))) return false;
+        step = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto at = [&](UINT i) { D3D12_CPU_DESCRIPTOR_HANDLE c = heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += static_cast<SIZE_T>(i) * step; return c; };
+        for (UINT k = 0; k < 4u; ++k)          // set k: its frame and its layer, side by side
+        {
+            d->CreateShaderResourceView(frames[k < ring ? k : 0u], nullptr, at(2u * k));
+            d->CreateShaderResourceView(hls[k < ring ? k : 0u], nullptr, at(2u * k + 1u));
+        }
+        for (UINT i = 0; i < 7u; ++i) d->CreateUnorderedAccessView(t[i].get(), nullptr, nullptr, at(8u + i));
+        d->CreateUnorderedAccessView(uio, nullptr, nullptr, at(15));
+        D3D12_DESCRIPTOR_RANGE range[2] = {};
+        range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range[0].NumDescriptors = 2;
+        range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; range[1].NumDescriptors = 8;
+        D3D12_ROOT_PARAMETER root[3] = {};
+        for (int i = 0; i < 2; ++i) { root[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; root[i].DescriptorTable.NumDescriptorRanges = 1; root[i].DescriptorTable.pDescriptorRanges = &range[i]; }
+        root[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; root[2].Constants.Num32BitValues = 6;
+        D3D12_ROOT_SIGNATURE_DESC rd = {};
+        rd.NumParameters = 3; rd.pParameters = root;
+        Ptr<ID3DBlob> blob, errors, code, cerr;
+        if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()))) return false;
+        if (FAILED(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(signature.put())))) return false;
+        if (FAILED(D3DCompile(kPlace, sizeof(kPlace) - 1, "place", nullptr, nullptr, "main", "cs_5_0", 0, 0, code.put(), cerr.put())))
+        {
+            if (cerr.get() != nullptr) Log("where the HUD stands: its shader did not compile: %.400s", static_cast<const char *>(cerr->GetBufferPointer()));
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = signature.get();
+        pd.CS.pShaderBytecode = code->GetBufferPointer(); pd.CS.BytecodeLength = code->GetBufferSize();
+        if (FAILED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(pso.put())))) return false;
+        ok = true;
+        return true;
+    }
+    // Set k's frame and layer readable, uio in UNORDERED_ACCESS (inside Hl::ui): UI colour and alpha into uio.
+    void run(ID3D12GraphicsCommandList *list, UINT k)
+    {
+        const UINT qw = (w + 3u) / 4u, qh = (h + 3u) / 4u, cw = (qw + 3u) / 4u, ch = (qh + 3u) / 4u;
+        ID3D12DescriptorHeap *heaps[] = { heap.get() };
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(signature.get());
+        list->SetPipelineState(pso.get());
+        D3D12_GPU_DESCRIPTOR_HANDLE a = heap->GetGPUDescriptorHandleForHeapStart(), b = a;
+        a.ptr += static_cast<UINT64>(2u * (k < 4u ? k : 0u)) * step;
+        b.ptr += static_cast<UINT64>(8u) * step;
+        list->SetComputeRootDescriptorTable(0, a);
+        list->SetComputeRootDescriptorTable(1, b);
+        D3D12_RESOURCE_BARRIER all = {};       // every step reads what the one before wrote
+        all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        const auto go = [&](UINT mode, UINT r, UINT gx, UINT gy)
+        {
+            UINT c[6] = { w, h, mode, r, 0u, 0u };
+            const float kx = 0.01f, ky = 0.09f;
+            memcpy(&c[4], &kx, 4); memcpy(&c[5], &ky, 4);
+            list->ResourceBarrier(1, &all);
+            list->SetComputeRoot32BitConstants(2, 6, c, 0);
+            list->Dispatch((gx + 7u) / 8u, (gy + 7u) / 8u, 1);
+        };
+        go(15u, 0u, qw, qh);
+        go(21u, 0u, cw, ch);
+        go(22u, (view_px != 0u ? 32768u : 0u) | (view_px << 16), cw, ch);
+        go(23u, 0u, qw, qh);
+        if (light) { go(18u, 0u, qw, qh); go(19u, 0u, qw, qh); go(20u, 0u, qw, qh); }
+        go(16u, 0u, qw, qh);
+        go(17u, light ? 1u : 0u, w, h);
+    }
+};
 struct Hl
 {
+    UiPlace *place = nullptr;                // see WHERE THE HUD STANDS (null: the layer's place is the HUD's)
     Ptr<ID3D12Resource> hlo, cnt, zero, rb;
     Ptr<ID3D12Resource> uio;   // THE UI LAYER: UI colour and alpha for frame generation (R16G16B16A16_UNORM: an alpha of 16 bits)
     Ptr<ID3D12Resource> ma, mb;              // see HUD EDGES: the blocks that differ (R32_UINT, a quarter of the size each way)
@@ -2350,7 +2671,7 @@ struct Hl
         ID3D12DescriptorHeap *heaps[] = { heap.get() };
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(signature.get());
-        list->SetPipelineState(mode >= 4u ? pso_edge.get() : pso.get());
+        list->SetPipelineState(mode >= 4u && mode != 8u ? pso_edge.get() : pso.get());
         const D3D12_GPU_DESCRIPTOR_HANDLE start = heap->GetGPUDescriptorHandleForHeapStart();
         D3D12_GPU_DESCRIPTOR_HANDLE a = start, b = start, c = start;
         a.ptr += static_cast<UINT64>(k) * step;
@@ -2450,7 +2771,8 @@ struct Hl
         D3D12_RESOURCE_BARRIER b0[] = { Transition(h_k, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                                         Transition(uio.get(), kRd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) };
         list->ResourceBarrier(2, b0);
-        run(list, k, g_ui_shadow ? 3u : 2u);   // 3: with the 2 pixels around the HUD (always, unless HostUiExact=1)
+        if (place != nullptr) { run(list, k, 8u); place->run(list, k); }   // see WHERE THE HUD STANDS
+        else run(list, k, g_ui_shadow ? 3u : 2u);   // 3: with the 2 pixels around the HUD (always, unless HostUiExact=1)
         D3D12_RESOURCE_BARRIER b1[] = { Transition(uio.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRd),
                                         Transition(cnt.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE) };
         list->ResourceBarrier(2, b1);
@@ -3766,14 +4088,27 @@ int main(int argc, char **argv)
     Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())), "fence");
     HANDLE done_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     UINT64 fence_value = 0;
-    const auto wait_gpu = [&](DWORD ms) {
-        if (FAILED(queue->Signal(fence.get(), ++fence_value))) return false;
-        if (fence->GetCompletedValue() < fence_value)
+    // THE GPU IS WAITED FOR UNTIL IT IS DONE (2026-12-25). This waited once and took the event for the answer. A wait that ran
+    // out (1 s in the main loop) left its request standing: the event came later, was taken for the NEXT frame's, and from
+    // then on every wait ended one frame early - the command allocator was reset under work the GPU was still doing, and
+    // the GPU hung (DEVICE_HUNG) within seconds. Seen each time MFG Unlock's Frame Warp set itself up (its preparation
+    // holds the queue for over 1 s; "GPU waits over 1 s 1", then the hang). Now the fence's value is the answer, whatever
+    // the event says, and the main loop goes on only when the frame is finished (or the device is gone: the value is then
+    // the largest there is).
+    const auto gpu_rest = [&](DWORD ms) {
+        const ULONGLONG from = GetTickCount64();
+        while (fence->GetCompletedValue() < fence_value)
         {
-            fence->SetEventOnCompletion(fence_value, done_event);
-            return WaitForSingleObject(done_event, ms) == WAIT_OBJECT_0;
+            const ULONGLONG gone = GetTickCount64() - from;
+            if (gone >= ms) return false;
+            if (FAILED(fence->SetEventOnCompletion(fence_value, done_event))) return false;
+            WaitForSingleObject(done_event, static_cast<DWORD>(ms - gone));
         }
         return true;
+    };
+    const auto wait_gpu = [&](DWORD ms) {
+        if (FAILED(queue->Signal(fence.get(), ++fence_value))) return false;
+        return gpu_rest(ms);
     };
 
     // ---- NGX and the stand-in DLSS SR ----
@@ -3789,7 +4124,7 @@ int main(int argc, char **argv)
     // input is always the depth's size. native: the output is that size too (the cheapest DLSS there is for it).
     // full: the output is the frame's size, a real DLSS SR pass; only if the native one is refused.
     const auto make_standin = [&](bool full) -> bool {
-        if (dlss != nullptr) { wait_gpu(2000); release(dlss); dlss = nullptr; }
+        if (dlss != nullptr) { wait_gpu(20000); release(dlss); dlss = nullptr; }
         const UINT rw = fw, rh = fh, ow = full ? width : fw, oh = full ? height : fh;
         MakeTexture(device.get(), rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, dummy_in.put(), "stand-in input");
@@ -3821,7 +4156,7 @@ int main(int argc, char **argv)
         Check(list->Close(), "close list (stand-in)");
         ID3D12CommandList *ls[] = { list.get() };
         queue->ExecuteCommandLists(1, ls);
-        wait_gpu(5000);
+        wait_gpu(20000);
         if (NVSDK_NGX_FAILED(r) || h == nullptr)
         {
             Log("stand-in DLSS SR (%s, %ux%u -> %ux%u) could not be created: 0x%08lX", full ? "full" : "native", rw, rh, ow, oh,
@@ -3909,6 +4244,7 @@ int main(int argc, char **argv)
     if (g_nr_state == 1) tm.init(device.get(), hdr->color_space == 3u);
     // see THE HUD-LESS FRAME
     Hl hl;
+    UiPlace ui_place;
     if (hl_have)
     {
         ID3D12Resource *hframes[4] = { s_col[0].get(), s_col[1].get(), s_col[2].get(), s_col[3].get() };
@@ -3917,6 +4253,14 @@ int main(int argc, char **argv)
         {
             g_hl_state = 1;
             g_hl_tag_w = hdr->width; g_hl_tag_h = hdr->height; g_hl_tag_fmt = hdr->color_fmt;
+            // see WHERE THE HUD STANDS: only for the game it was measured in
+            if (IniGet(L"HostUiPlace", 1) != 0 && GetFileAttributesW((SelfFolder() + L"..\\Cyberpunk2077.exe").c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                ui_place.light = hdr->color_space == 3u && hdr->color_fmt == static_cast<uint32_t>(DXGI_FORMAT_R10G10B10A2_UNORM);
+                if (ui_place.init(device.get(), hdr->width, hdr->height, ring, hframes, hhls, hl.uio.get())) hl.place = &ui_place;
+                Log("the UI layer: %s", hl.place != nullptr ? "its place worked out as Cyberpunk 2077 bends it, with its shadow and its light; marks that go with the scene are left to it (HostUiPlace=0: as in v1.1.4)"
+                                                            : "its place could NOT be worked out, it is told as in v1.1.4");
+            }
             if (g_nr_state == 1) { nr.attach_hl(device.get(), hl.hlo.get()); hl.attach_fin(device.get(), nr.fin.get()); }
             Log("the HUD-less frame: ready (%ux%u format %u); %s; with DLSS 5 of the relay %s",
                 hdr->width, hdr->height, hdr->color_fmt, g_hl_enable ? "used once the add-on sends it" : "switched off in the panel",
@@ -3996,6 +4340,8 @@ int main(int argc, char **argv)
     // a tile outside the set. The add-on follows the set only while this side measures (hl_tile_on).
     static uint32_t tile_cnt[MGPU_LINK_TILE_WORDS * 32u];
     static long long tile_seen[MGPU_LINK_TILE_WORDS * 32u];
+    static uint32_t tile_was[MGPU_LINK_TILE_WORDS * 32u];      // see WHERE THE HUD STANDS: the counts of the frame before
+    static long long tile_next[MGPU_LINK_TILE_WORDS * 32u];    // when a tile beside this one last changed
     long long t_tile_meas = 0, t_tile_log = 0;
     unsigned tile_lines = 0;
     g_tile_total = hl.ok ? hl.ttotal : 0u;
@@ -4007,10 +4353,27 @@ int main(int argc, char **argv)
         t_tile_meas = now;
         uint32_t nb[MGPU_LINK_TILE_WORDS] = {};
         unsigned act = 0;
+        if (hl.place != nullptr)
+        {   // see WHERE THE HUD STANDS: a mark that moves is in the next tile before that is measured (two frames late): the
+            // tiles around one whose HUD changes by an eighth come as well, for a third of a second
+            const int cols = static_cast<int>(hl.tcols), rows = static_cast<int>(hl.ttotal / hl.tcols);
+            for (int i = 0; i < static_cast<int>(hl.ttotal); ++i)
+            {
+                const uint32_t c = tile_cnt[i], b = tile_was[i];
+                tile_was[i] = c;
+                if ((c > b ? c - b : b - c) * 8u <= (c > b ? c : b)) continue;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        const int x = i % cols + dx, y = i / cols + dy;
+                        if (x >= 0 && x < cols && y >= 0 && y < rows) tile_next[y * cols + x] = now;
+                    }
+            }
+        }
         for (UINT i = 0; i < hl.ttotal; ++i)
         {
             if (tile_cnt[i] != 0u) tile_seen[i] = now;
-            if (tile_seen[i] != 0 && ms(tile_seen[i], now) < 4000.0) { nb[i >> 5] |= 1u << (i & 31u); ++act; }
+            if ((tile_seen[i] != 0 && ms(tile_seen[i], now) < 4000.0) || (tile_next[i] != 0 && ms(tile_next[i], now) < 330.0)) { nb[i >> 5] |= 1u << (i & 31u); ++act; }
         }
         g_tile_act = act;
         for (UINT wd = 0; wd < MGPU_LINK_TILE_WORDS; ++wd)
@@ -4558,6 +4921,15 @@ int main(int argc, char **argv)
                     const double sh = hl.share();
                     if (sh >= 0.0) g_hl_share = sh;
                     tiles_step(t_wake);   // THE HUD REGION IN TILES: the same measurement, tile by tile
+                    if (hl.place != nullptr)
+                    {   // see WHERE THE HUD STANDS: how far the view turned since the frame before (from a tenth of a degree on)
+                        static float was[3] = {};
+                        const float *const f = meta.cam_fwd;
+                        const float c[3] = { f[1] * was[2] - f[2] * was[1], f[2] * was[0] - f[0] * was[2], f[0] * was[1] - f[1] * was[0] };
+                        const float turn = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]), px = turn * 0.5f * static_cast<float>(hdr->width);
+                        ui_place.view_px = meta.cam_ok != 0u && turn > 0.00175f ? static_cast<UINT>(px < 200.0f ? px : 200.0f) : 0u;
+                        memcpy(was, f, sizeof was);
+                    }
                     hl.ui(list.get(), k, s_hl[k].get());
                     hl_in = true;
                     // a layer over half the frame is not a HUD (a menu drawn over everything, or - found by itself - the
@@ -5048,7 +5420,14 @@ int main(int argc, char **argv)
                 if (shown == DXGI_ERROR_DEVICE_REMOVED || shown == DXGI_ERROR_DEVICE_RESET) Fail("the device was removed", shown);
             }
             else ++presented;
-            if (!wait_gpu(1000)) ++slow_gpu;
+            if (!wait_gpu(1000))
+            {   // see THE GPU IS WAITED FOR UNTIL IT IS DONE
+                ++slow_gpu;
+                const bool done = gpu_rest(20000);
+                if (slow_gpu <= 20u || !done)
+                    Log("the GPU took %.0f ms for frame %llu%s", ms(t_ret, Qpc()), meta.frame, done ? "; waited for it" : " and is still not done");
+                if (!done) Fail("the GPU does not finish a frame");
+            }
             if (hl_dump_at != 0ull)
             {   // see THE HUD-LESS FRAME: written beside this program, with what they are, for a look at why they differ
                 const UINT dw = hl_dump_fp.Footprint.Width, dh = hl_dump_fp.Footprint.Height, pitch = hl_dump_fp.Footprint.RowPitch;
@@ -5225,7 +5604,7 @@ int main(int argc, char **argv)
         {
             g_menu_hold_dirty = false;
             SendSetting(MGPU_LINK_SET_MENU_HOLD, g_menu_hold * 100);
-            Log("menu: the game is %s, sent to the add-on", g_menu_hold == 0 ? "not held" : "held at the panel's menu rate");
+            Log("menu: the game is %s, sent to the add-on", g_menu_hold == 0 ? "not held" : "held at 180 fps at most");
         }
         if (refresh_hz != 0u)
         {   // the rate a menu is held at (the add-on lets go of the locked rate where the game hands over no vectors)

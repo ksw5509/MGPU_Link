@@ -621,8 +621,23 @@ static long long read_crc_key(const char *name)
     }
     return k;
 }
+struct MgpuIniLock   // see THE FILE SHARED WITH THE OUTPUT PROGRAM: one writer of mgpu.ini at a time, across both programs
+{
+    HANDLE m = nullptr;
+    MgpuIniLock()
+    {
+        m = CreateMutexW(nullptr, FALSE, L"Local\\MGPU_Link_mgpu_ini");
+        if (m == nullptr) return;
+        const DWORD w = WaitForSingleObject(m, 3000);
+        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(m); m = nullptr; }
+    }
+    ~MgpuIniLock() { if (m != nullptr) { ReleaseMutex(m); CloseHandle(m); } }
+    MgpuIniLock(const MgpuIniLock &) = delete;
+    MgpuIniLock &operator=(const MgpuIniLock &) = delete;
+};
 static bool write_crc_key(const wchar_t *name, unsigned crc)
 {
+    MgpuIniLock lock;
     wchar_t dir[MAX_PATH];
     if (!module_dir(dir, MAX_PATH)) return false;
     wchar_t path[MAX_PATH], val[16];
